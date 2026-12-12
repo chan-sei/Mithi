@@ -1,0 +1,88 @@
+﻿diff --git a/backend-php/database.php b/backend-php/database.php
+index 4a2c21c..23f58fd 100644
+--- a/backend-php/database.php
++++ b/backend-php/database.php
+@@ -93,6 +93,83 @@ final class Database
+         return $available;
+     }
+ 
++    public static function ensureFinancialTables(PDO $connection): void
++    {
++        foreach ([
++            'reference_no' => 'VARCHAR(100) NULL',
++            'verified_by' => 'INT NULL',
++            'verified_at' => 'DATETIME NULL',
++            'failure_reason' => 'VARCHAR(255) NULL',
++        ] as $column => $definition) {
++            $check = $connection->query("SHOW COLUMNS FROM payments LIKE " . $connection->quote($column));
++            if ($check->fetch() === false) {
++                $connection->exec("ALTER TABLE payments ADD COLUMN `{$column}` {$definition}");
++            }
++        }
++        $referenceIndex = $connection->query(
++            "SHOW INDEX FROM payments WHERE Key_name = 'uq_payments_method_reference'"
++        );
++        if ($referenceIndex->fetch() === false) {
++            $connection->exec(
++                'CREATE UNIQUE INDEX uq_payments_method_reference ON payments (method, reference_no)'
++            );
++        }
++
++        if ($connection->query("SHOW TABLES LIKE 'payment_verifications'")->fetch() === false) {
++        $connection->exec("
++            CREATE TABLE IF NOT EXISTS payment_verifications (
++                id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
++                payment_id BIGINT UNSIGNED NOT NULL,
++                verifier_id BIGINT UNSIGNED NOT NULL,
++                previous_status VARCHAR(20) NOT NULL,
++                new_status VARCHAR(20) NOT NULL,
++                notes VARCHAR(500) NULL,
++                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
++                KEY idx_payment_verifications_payment (payment_id, created_at),
++                CONSTRAINT fk_payment_verifications_payment
++                    FOREIGN KEY (payment_id) REFERENCES payments(id)
++                    ON UPDATE CASCADE ON DELETE RESTRICT,
++                CONSTRAINT fk_payment_verifications_user
++                    FOREIGN KEY (verifier_id) REFERENCES users(id)
++                    ON UPDATE CASCADE ON DELETE RESTRICT
++            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
++        ");
++        }
++
++        if ($connection->query("SHOW TABLES LIKE 'refund_requests'")->fetch() === false) {
++        $connection->exec("
++            CREATE TABLE IF NOT EXISTS refund_requests (
++                id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
++                payment_id BIGINT UNSIGNED NOT NULL,
++                order_id BIGINT UNSIGNED NOT NULL,
++                user_id BIGINT UNSIGNED NOT NULL,
++                amount DECIMAL(10,2) NOT NULL,
++                reason VARCHAR(500) NOT NULL,
++                status VARCHAR(20) NOT NULL DEFAULT 'pending',
++                admin_notes VARCHAR(1000) NULL,
++                provider_reference VARCHAR(100) NULL,
++                reviewed_by BIGINT UNSIGNED NULL,
++                requested_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
++                reviewed_at DATETIME NULL,
++                KEY idx_refund_requests_payment (payment_id, status),
++                KEY idx_refund_requests_user (user_id, requested_at),
++                CONSTRAINT fk_refund_requests_payment
++                    FOREIGN KEY (payment_id) REFERENCES payments(id)
++                    ON UPDATE CASCADE ON DELETE RESTRICT,
++                CONSTRAINT fk_refund_requests_order
++                    FOREIGN KEY (order_id) REFERENCES orders(id)
++                    ON UPDATE CASCADE ON DELETE RESTRICT,
++                CONSTRAINT fk_refund_requests_user
++                    FOREIGN KEY (user_id) REFERENCES users(id)
++                    ON UPDATE CASCADE ON DELETE RESTRICT,
++                CONSTRAINT fk_refund_requests_reviewer
++                    FOREIGN KEY (reviewed_by) REFERENCES users(id)
++                    ON UPDATE CASCADE ON DELETE SET NULL
++            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
++        ");
++        }
++    }
++
+     public static function ensureProfileImage(PDO $connection): void
+     {
+         if ($connection->query("SHOW COLUMNS FROM users LIKE 'profile_image_url'")->fetch() === false) {
