@@ -671,10 +671,10 @@ try {
         ? " WHERE p.`store_id` = :store_id "
         : " WHERE 1 = 0 ";
     $revenueExpr = $hasOrderItems
-        ? "COALESCE(SUM(CASE WHEN o.`status` IN ('delivered', 'completed') THEN oi.`subtotal` ELSE 0 END), 0)"
+        ? "COALESCE(SUM(CASE WHEN o.`status` = 'delivered' THEN oi.`subtotal` ELSE 0 END), 0)"
         : "0";
     $totalsStmt = $db->prepare(
-        "SELECT COUNT(DISTINCT o.`id`) AS order_count,
+        "SELECT COUNT(DISTINCT CASE WHEN o.`status` <> 'cancelled' THEN o.`id` END) AS order_count,
                 COUNT(DISTINCT CASE WHEN o.`status` = 'pending' THEN o.`id` END) AS pending_orders,
                 {$revenueExpr} AS revenue
          {$orderFromJoins}

@@ -306,6 +306,11 @@ export default function CheckoutPage() {
     cartRequest
       .then((res) => {
         if (cancelled) return;
+        if (!res.success && !directPurchase) {
+          const error = new Error(res.message || 'Could not load your cart.');
+          error.status = res.status;
+          throw error;
+        }
         if (directPurchase) {
           const product = directPurchase.product || {};
           const variant = directPurchase.variant || {};
@@ -314,7 +319,7 @@ export default function CheckoutPage() {
           setItems([{ product_id: directPurchase.productId, variant_id: directPurchase.variantId,
             product_name: product.name, quantity, price, unit_price: price, subtotal: price * quantity,
             size: variant.size, color: variant.color, image_url: product.image,
-            store_id: product.store_id, store_name: product.store_name || product.store?.name,
+            store_id: product.store_id, store_name: product.store_name || (typeof product.store === 'string' ? product.store : product.store?.name),
             store_province: product.store_province || product.store?.province,
             store_region: product.store_region || product.store?.region }]);
           setSubtotal(price * quantity);
@@ -358,7 +363,7 @@ export default function CheckoutPage() {
       .catch((err) => {
         if (cancelled) return;
         if (err.status === 401) setAuthRequired(true);
-        else setToast({ message: err.message, type: "error" });
+        else setSelectionError(err.message || "Could not load your cart. Please try again.");
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -723,7 +728,7 @@ export default function CheckoutPage() {
   if (loading) {
     return (
       <>
-        <Navbar />
+        <Navbar deferRequests />
         <main className="checkout-page">
           <h1
             style={{
@@ -736,6 +741,7 @@ export default function CheckoutPage() {
           >
             Checkout
           </h1>
+          <p role="status">Loading your cart…</p>
         </main>
         <Footer />
       </>
@@ -1380,7 +1386,7 @@ export default function CheckoutPage() {
                 }}
               >
                 {form.paymentMethod === "cod"
-                  ? "COD is recorded as pending until delivery is confirmed."
+                  ? "COD remains pending until the collection is recorded after delivery."
                   : "Simulated payment: no money is charged and account details are not verified. The payment stays pending for administrative review."}
               </small>
               {form.paymentMethod === "ewallet" && (

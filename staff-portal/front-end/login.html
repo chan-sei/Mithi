@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Staff sign-in · Mithi</title>
+  <script>
+    const portal = new URLSearchParams(location.search).get('portal');
+    location.replace(portal === 'administrator' ? 'administrator-login.php' : 'employee-login.php');
+  </script>
+</head>
+<body>
+  <p>Opening sign-in…</p>
+</body>
+</html>

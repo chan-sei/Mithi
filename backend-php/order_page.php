@@ -39,18 +39,12 @@ try {
             d.tracking_no,
             d.carrier
         FROM orders o
-        LEFT JOIN payments p
-            ON p.id = (
-                SELECT p2.id FROM payments p2
-                WHERE p2.order_id = o.id
-                ORDER BY p2.id DESC LIMIT 1
-            )
-        LEFT JOIN deliveries d
-            ON d.id = (
-                SELECT d2.id FROM deliveries d2
-                WHERE d2.order_id = o.id
-                ORDER BY d2.id DESC LIMIT 1
-            )
+        LEFT JOIN (SELECT order_id, MAX(id) AS latest_id FROM payments GROUP BY order_id) latest_payment
+            ON latest_payment.order_id = o.id
+        LEFT JOIN payments p ON p.id = latest_payment.latest_id
+        LEFT JOIN (SELECT order_id, MAX(id) AS latest_id FROM deliveries GROUP BY order_id) latest_delivery
+            ON latest_delivery.order_id = o.id
+        LEFT JOIN deliveries d ON d.id = latest_delivery.latest_id
         WHERE o.user_id = :user_id
         ORDER BY o.created_at DESC, o.id DESC
         LIMIT 50

@@ -1,0 +1,118 @@
+.login-layout {
+  display: grid;
+  grid-template-columns: minmax(0, .96fr) minmax(0, 1fr);
+  min-height: 100svh;
+}
+.login-brand {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 3rem;
+  padding: clamp(2rem, 5.5vw, 5rem);
+  min-height: 31rem;
+  background: var(--mithi-navy);
+  color: var(--mithi-cream);
+}
+.login-brand::after {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  width: min(38vw, 33rem);
+  aspect-ratio: 1;
+  bottom: -10rem;
+  right: -8rem;
+  border-radius: 50%;
+  border: 1px solid rgb(244 239 227 / .36);
+  box-shadow: 0 0 0 2rem rgb(244 239 227 / .08), 0 0 0 4rem rgb(244 239 227 / .05);
+}
+.login-wordmark {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  font-size: clamp(1.65rem, 3vw, 2.1rem);
+  line-height: 1;
+  color: var(--mithi-white);
+  letter-spacing: -.055em;
+}
+.login-brand-title {
+  font-size: clamp(2.5rem, 5.2vw, 5rem);
+  line-height: 1.03;
+  letter-spacing: -.055em;
+}
+.login-brand-title span { display: inline-block; }
+.login-brand-title::after {
+  content: "";
+  display: block;
+  width: 3.3rem;
+  height: 4px;
+  margin-top: 1.3rem;
+  border-radius: 99px;
+  background: var(--mithi-amber);
+}
+.login-brand-footer { color: var(--mithi-cream); font-size: .85rem; font-weight: 500; }
+.login-brand :focus-visible { outline-color: var(--mithi-cream); }
+.login-panel { display: grid; place-items: center; padding: clamp(1rem, 5vw, 3rem); }
+.login-card {
+  width: min(100%, 26rem);
+  padding: clamp(1.25rem, 4vw, 2.1rem);
+  border: 1px solid var(--mithi-border);
+  border-radius: 16px;
+  background: var(--mithi-white);
+  box-shadow: 0 7px 28px rgb(59 79 102 / .08);
+}
+.login-title { font-size: clamp(1.5rem, 3.1vw, 1.82rem); line-height: 1.2; letter-spacing: -.035em; }
+.login-description { margin-top: .45rem; color: var(--mithi-slate); font-size: .91rem; }
+.login-form { display: grid; gap: .9rem; margin-top: 1.45rem; }
+.field { display: grid; gap: .36rem; min-width: 0; }
+.field label { font-size: .85rem; font-weight: 600; }
+.field input, .field select {
+  min-height: 43px;
+  width: 100%;
+  padding: .55rem .65rem;
+  border: 1px solid var(--mithi-border);
+  border-radius: 7px;
+  background: var(--mithi-paper);
+}
+.field input::placeholder { color: var(--mithi-gray); }
+.login-submit {
+  min-height: 43px;
+  padding: .55rem 1rem;
+  border: 0;
+  border-radius: 7px;
+  background: var(--mithi-navy);
+  color: var(--mithi-white);
+}
+.login-submit:not(:disabled):hover { background: var(--mithi-deep-navy); }
+.login-submit:disabled { opacity: .58; }
+.login-alert {
+  display: flex;
+  gap: .65rem;
+  align-items: flex-start;
+  margin-top: 1rem;
+  padding: .7rem;
+  border: 1px solid #e5b3a7;
+  border-radius: 7px;
+  background: #fff2ee;
+  color: #78362c;
+  font-size: .82rem;
+}
+.login-alert .icon { width: 18px; height: 18px; flex: 0 0 18px; stroke: currentColor; stroke-width: 2; fill: none; }
+.login-alert-title { font-weight: 600; }
+.login-help { font-size: .8rem; color: var(--mithi-slate); }
+@media (max-width: 760px) {
+  .login-layout { grid-template-columns: minmax(0, 1fr); }
+  .login-brand { min-height: 0; gap: 1rem; padding: 1.15rem max(1.25rem, 5vw); }
+  .login-brand-title { font-size: clamp(1.95rem, 7vw, 3rem); }
+  .login-brand-title::after { margin-top: .6rem; width: 2.6rem; }
+  .login-brand-footer { font-size: .74rem; }
+  .login-panel { padding: 1rem; align-items: start; }
+}
+
+.password-wrap { position: relative; display: flex; align-items: center; }
+.password-wrap input { padding-right: 3rem; }
+.password-toggle { position: absolute; right: .45rem; display: grid; place-items: center; width: 34px; height: 34px; padding: .35rem; border: 0; border-radius: 6px; background: transparent; color: var(--mithi-slate); }
+.password-toggle:hover { background: var(--mithi-cream); }
+.password-toggle svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }

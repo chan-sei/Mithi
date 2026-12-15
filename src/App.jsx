@@ -1,6 +1,6 @@
 import WalletDemoPage from './pages/WalletDemoPage';
 import AdminFinancePage from './pages/AdminFinancePage';
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { Routes, Route, Navigate, Link, useLocation, useParams, useNavigate } from 'react-router-dom';
 import Navbar from './components/shared/Navbar';
 import Footer from './components/shared/Footer';
@@ -19,17 +19,22 @@ import PurchaseHistoryPage from './pages/PurchaseHistoryPage';
 import NotificationsPage from './pages/NotificationsPage';
 import LastViewedPage from './pages/LastViewedPage';
 import './seller/seller.css';
-import SellerLoginPage from './seller-pages/pages/LoginPage';
-import SignupPage from './seller-pages/pages/SignupPage';
-import ShopSetupPage from './seller-pages/pages/ShopSetupPage';
-import BusinessInfoPage from './seller-pages/pages/BusinessInfoPage';
-import DashboardPage from './seller-pages/pages/DashboardPage';
-import StoreSettingsPage from './seller-pages/pages/StoreSettingsPage';
-import InventoryPage from './seller-pages/pages/InventoryPage';
-import AddProductPage from './seller-pages/pages/AddProductPage';
-import OrdersPage from './seller-pages/pages/OrdersPage';
-import SellerNotificationsPage from './seller-pages/pages/NotificationsPage';
-import ReportsPage from './seller-pages/pages/ReportsPage';
+const SellerLoginPage = lazy(() => import('./seller-pages/pages/LoginPage'));
+const SignupPage = lazy(() => import('./seller-pages/pages/SignupPage'));
+const ShopSetupPage = lazy(() => import('./seller-pages/pages/ShopSetupPage'));
+const BusinessInfoPage = lazy(() => import('./seller-pages/pages/BusinessInfoPage'));
+const DashboardPage = lazy(() => import('./seller-pages/pages/DashboardPage'));
+const StoreSettingsPage = lazy(() => import('./seller-pages/pages/StoreSettingsPage'));
+const InventoryPage = lazy(() => import('./seller-pages/pages/InventoryPage'));
+const AddProductPage = lazy(() => import('./seller-pages/pages/AddProductPage'));
+const OrdersPage = lazy(() => import('./seller-pages/pages/OrdersPage'));
+const SellerNotificationsPage = lazy(() => import('./seller-pages/pages/NotificationsPage'));
+const ReportsPage = lazy(() => import('./seller-pages/pages/ReportsPage'));
+
+function PortalRedirect({ href }) {
+  useEffect(() => { window.location.replace(href); }, [href]);
+  return <p>Opening the portal… <a href={href}>Continue</a></p>;
+}
 
 const POLICIES = [
   {
@@ -227,7 +232,8 @@ function resolveMediaUrl(url) {
     trimmed.startsWith('http://') ||
     trimmed.startsWith('https://') ||
     trimmed.startsWith('data:') ||
-    trimmed.startsWith('blob:')
+    trimmed.startsWith('blob:') ||
+    trimmed.startsWith('/product-images/')
   ) {
     return trimmed;
   }
@@ -317,11 +323,10 @@ function ProductDetailPage() {
   const [newCartName, setNewCartName] = useState('');
   const [creatingCart, setCreatingCart] = useState(false);
 
-  async function refreshProductAndReviews(productId) {
-    const [res, flashSale] = await Promise.all([
-      catalogApi.product(productId),
-      fetchFlashSaleForProduct(productId),
-    ]);
+  async function refreshProductAndReviews(productId, { onInitial, isCurrent = () => true } = {}) {
+    const productRequest = catalogApi.product(productId);
+    const flashRequest = fetchFlashSaleForProduct(productId);
+    const res = await productRequest;
     const found = res.data?.[0];
     if (!found) return null;
 
@@ -339,6 +344,26 @@ function ProductDetailPage() {
       count: found.review_count ?? mergedReviews.length,
       average: found.rating ?? 0,
     };
+
+    let activeFlashSale =
+      (found.flash_price != null && Number(found.flash_price) > 0
+        ? {
+            flash_sale_id: Number(found.flash_sale_id) || null,
+            flash_price: Number(found.flash_price),
+            original_price: Number(found.original_price ?? found.base_price ?? found.price) || 0,
+            flash_stock: Number(found.flash_stock) || 0,
+            ends_at: found.ends_at || null,
+          }
+        : null);
+    if (isCurrent()) {
+      const initialProduct = { ...found, reviews: mergedReviews, review_summary: summary, active_flash_sale: activeFlashSale };
+      setProduct(initialProduct);
+      setRelated(res.related || []);
+      onInitial?.(initialProduct);
+    }
+
+    const flashSale = await flashRequest;
+    activeFlashSale = flashSale || activeFlashSale;
 
     try {
       const listRes = await postAuthReview({ action: 'review_list', product_id: Number(found.id) });
@@ -374,18 +399,6 @@ function ProductDetailPage() {
       // Keep product endpoint reviews if review_list is unavailable
     }
 
-    const activeFlashSale =
-      flashSale ||
-      (found.flash_price != null && Number(found.flash_price) > 0
-        ? {
-            flash_sale_id: Number(found.flash_sale_id) || null,
-            flash_price: Number(found.flash_price),
-            original_price: Number(found.original_price ?? found.base_price ?? found.price) || 0,
-            flash_stock: Number(found.flash_stock) || 0,
-            ends_at: found.ends_at || null,
-          }
-        : null);
-
     const updatedProduct = {
       ...found,
       rating: summary.average,
@@ -397,8 +410,7 @@ function ProductDetailPage() {
       flash_stock: activeFlashSale ? Number(activeFlashSale.flash_stock) : null,
       ends_at: activeFlashSale ? activeFlashSale.ends_at : null,
     };
-    setProduct(updatedProduct);
-    setRelated(res.related || []);
+    if (isCurrent()) setProduct(updatedProduct);
     return updatedProduct;
   }
 
@@ -418,13 +430,10 @@ function ProductDetailPage() {
     if (reviewFileInputRef.current) reviewFileInputRef.current.value = '';
     setEditingReviewId(null);
 
-    refreshProductAndReviews(id)
-      .then(found => {
-        if (cancelled) return;
-        if (!found) {
-          setNotFound(true);
-          return;
-        }
+    refreshProductAndReviews(id, {
+      isCurrent: () => !cancelled,
+      onInitial: found => {
+        setLoading(false);
         authApi.profile()
           .then(profile => {
             if (!cancelled) {
@@ -444,7 +453,9 @@ function ProductDetailPage() {
         const list = found.variants || [];
         const firstAvailable = list.find(v => v.stock > 0) || list[0];
         setVariantId(firstAvailable ? firstAvailable.id : null);
-      })
+      },
+    })
+      .then(found => { if (!cancelled && !found) setNotFound(true); })
       .catch(() => {
         if (!cancelled) setNotFound(true);
       })
@@ -508,7 +519,7 @@ function ProductDetailPage() {
   const currentImage = gallery[Math.min(activeImage, Math.max(0, gallery.length - 1))];
   const wishlisted = wishlistState.productId === Number(product?.id) && wishlistState.saved;
 
-  async function executeAddToCart(buyNow, targetCartId = null) {
+  async function executeAddToCart(targetCartId = null) {
     setBusy(true);
     try {
       const cart = await cartApi.add(
@@ -522,16 +533,10 @@ function ProductDetailPage() {
         const totalBadge = cart.data.carts.reduce((sum, c) => sum + Number(c.item_count || 0), 0);
         window.dispatchEvent(new CustomEvent('mithi:cart', { detail: { count: totalBadge } }));
       }
-      if (buyNow) {
-        const cartItem = (cart.data?.items || []).find(item =>
-          Number(item.product_id) === Number(product.id)
-          && (item.variant_id == null ? null : Number(item.variant_id)) === (selectedVariant ? Number(selectedVariant.id) : null)
-        );
-        if (!cartItem) {
-          throw new Error('The product was added, but could not be found in your cart. Please check out from your cart.');
-        }
-        navigate('/checkout', { state: { cartItemIds: [Number(cartItem.cart_item_id)], cartId: targetCartId } });
-        return;
+      if (!cart.success) {
+        const error = new Error(cart.message || 'Could not add this product to your cart.');
+        error.status = cart.status;
+        throw error;
       }
       const chosenCart = (cart?.data?.carts || userCarts).find(c => Number(c.id) === Number(targetCartId));
       setCartModalOpen(false);
@@ -563,7 +568,29 @@ function ProductDetailPage() {
       return;
     }
     if (buyNow) {
-      await executeAddToCart(true, null);
+      setBusy(true);
+      try {
+        const profile = await authApi.profile();
+        if (!profile.user) {
+          if (profile.status === 401) {
+            setToast({ message: 'Please log in before checking out.', type: 'info' });
+            navigate('/login');
+          } else {
+            setToast({ message: profile.message || 'Could not verify your account. Please try again.', type: 'error' });
+          }
+          return;
+        }
+        navigate('/checkout', { state: { directPurchase: {
+          productId: product.id,
+          variantId: selectedVariant?.id ?? null,
+          quantity: qty,
+          unitPrice,
+          product,
+          variant: selectedVariant,
+        } } });
+      } finally {
+        setBusy(false);
+      }
       return;
     }
     setBusy(true);
@@ -593,7 +620,7 @@ function ProductDetailPage() {
       const created = await cartApi.createCart(newCartName.trim());
       const createdId = created?.data?.active_cart_id;
       if (Array.isArray(created?.data?.carts)) setUserCarts(created.data.carts);
-      await executeAddToCart(false, createdId);
+      await executeAddToCart(createdId);
     } catch (err) {
       setToast({ message: err.message || 'Could not create cart.', type: 'error' });
     } finally {
@@ -1224,7 +1251,7 @@ function ProductDetailPage() {
 
   return (
     <>
-      <Navbar />
+      <Navbar deferRequests={loading} />
       <Toast message={toast.message} type={toast.type} onClose={() => setToast({ message: '', type: 'info' })} />
       <main className="product-detail-page" style={{ maxWidth: 1200, margin: '32px auto', padding: '0 clamp(14px,3vw,40px) 60px' }}>
         {body}
@@ -1266,7 +1293,7 @@ function ProductDetailPage() {
                   key={c.id}
                   type="button"
                   disabled={busy}
-                  onClick={() => executeAddToCart(false, c.id)}
+                  onClick={() => executeAddToCart(c.id)}
                   style={{
                     display: 'flex', justifyContent: 'space-between', alignItems: 'center',
                     padding: '12px 14px', borderRadius: 12, border: '1px solid #eadfc9',
@@ -1579,6 +1606,7 @@ function CustomerProfileRoute() {
 export default function App() {
   return (
     <>
+      <Suspense fallback={<main role="status" style={{ padding: '2rem', textAlign: 'center' }}>Loading page…</main>}>
       <Routes>
         <Route path="/"                 element={<HomePage />} />
         <Route path="/home"             element={<HomePage />} />
@@ -1598,6 +1626,15 @@ export default function App() {
         <Route path="/notifications"    element={<NotificationsPage />} />
         <Route path="/last-viewed"      element={<LastViewedPage />} />
         <Route path="/admin/finance"    element={<AdminFinancePage />} />
+
+        {/* Staff/Finance Portal */}
+        <Route path="/staff/login"        element={<PortalRedirect href="/employee/employee-login.php" />} />
+        <Route path="/staff/dashboard"    element={<PortalRedirect href="/employee/employee.php" />} />
+
+        {/* Admin Portal */}
+        <Route path="/admin/login"        element={<PortalRedirect href="/administrator/administrator-login.php" />} />
+        <Route path="/admin/dashboard"    element={<PortalRedirect href="/administrator/administrator.php" />} />
+
         <Route path="/seller/login"            element={<SellerLoginPage />} />
         <Route path="/seller/signup"           element={<SignupPage />} />
         <Route path="/seller/onboarding/shop"  element={<ShopSetupPage />} />
@@ -1611,6 +1648,7 @@ export default function App() {
         <Route path="/seller/reports"          element={<ReportsPage />} />
         <Route path="*"                 element={<Navigate to="/" replace />} />
       </Routes>
+      </Suspense>
     </>
   );
 }

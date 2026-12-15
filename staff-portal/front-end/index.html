@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#3B4F66">
+  <title>Resolution Desk · Mithi</title>
+  <link rel="icon" href="assets/brand/previous-mark.png" type="image/png">
+  <link rel="stylesheet" href="assets/styles/brand.css">
+  <link rel="stylesheet" href="assets/styles/resolution-desk.css">
+  <script defer src="assets/scripts/resolution-desk.js"></script>
+</head>
+<body>
+  <p id="startup" role="status">Opening workspace…</p>
+  <div id="workspace" hidden>
+    <aside>
+      <div class="brand wordmark">
+        <img class="brand-logo" src="assets/brand/previous-mark.png" width="45" height="45" alt="">
+        Mithi
+      </div>
+      <nav aria-label="Case views">
+        <button type="button" data-view="all"><span aria-hidden="true">▤</span> Case register</button>
+        <button type="button" data-view="disputes"><span aria-hidden="true">⚑</span> Disputes</button>
+        <button type="button" data-view="refunds"><span aria-hidden="true">↺</span> Refund tracking</button>
+        <button type="button" data-view="approvals" hidden><span aria-hidden="true">✓</span> Refund approval</button>
+      </nav>
+      <p class="side-foot">Mithi Marketplace</p>
+    </aside>
+
+    <main class="desk">
+      <header class="desk-header">
+        <p>Workspace <span aria-hidden="true">/</span> Resolution Desk</p>
+        <div class="header-actions">
+          <a id="portalHome" class="desk-link" hidden>Back to portal</a>
+          <button type="button" id="manageStaff" hidden>Manage staff accounts</button>
+          <button type="button" id="signout">Sign out</button>
+        </div>
+      </header>
+
+      <div class="content">
+        <div class="intro">
+          <div>
+            <h1 id="heading">Case register</h1>
+            <p id="identity"></p>
+            <p id="orderContext"></p>
+            <a id="allOrders" href="/resolution/" hidden>View cases for all orders</a>
+          </div>
+          <button type="button" id="newCase" class="gold" hidden>File a request</button>
+        </div>
+        <section id="metrics" aria-label="Case summary"></section>
+
+        <section class="register" aria-labelledby="listTitle">
+          <div class="tools">
+            <h2 id="listTitle">All cases</h2>
+            <div>
+              <input id="search" type="search" aria-label="Search cases" placeholder="Search cases or orders">
+              <select id="status" aria-label="Filter by status">
+                <option value="">All statuses</option>
+                <option value="requested">Requested</option>
+                <option value="under_review">Under review</option>
+                <option value="pending_admin_approval">Pending Administrator approval</option>
+                <option value="auto_approved">Automatically approved</option>
+                <option value="approved">Approved</option>
+                <option value="processing">Payout processing</option>
+                <option value="failed">Payout failed</option>
+                <option value="rejected">Rejected</option>
+                <option value="refunded">Refunded</option>
+                <option value="disputed">Disputed</option>
+              </select>
+              <button type="button" id="exportReport">Export report</button>
+              <button type="button" id="refresh" title="Reload case register" aria-label="Reload case register">↻</button>
+            </div>
+          </div>
+          <p id="message" role="status"></p>
+          <div class="scroll">
+            <table>
+              <thead>
+                <tr><th scope="col">Case / order</th><th scope="col">Item</th><th scope="col">Request</th><th scope="col">Amount</th><th scope="col">Status</th><th scope="col"><span class="sr">Details</span></th></tr>
+              </thead>
+              <tbody id="rows"></tbody>
+            </table>
+          </div>
+          <footer>
+            <span id="count"></span>
+            <div>
+              <button type="button" id="prev" aria-label="Previous page">←</button>
+              <button type="button" id="next" aria-label="Next page">→</button>
+            </div>
+          </footer>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="modal" aria-label="Resolution Desk">
+    <div class="modal-head">
+      <span>Resolution Desk</span>
+      <button type="button" id="close" aria-label="Close dialog">×</button>
+    </div>
+    <div id="body"></div>
+    <p id="dialogError" role="alert" class="error"></p>
+  </dialog>
+</body>
+</html>

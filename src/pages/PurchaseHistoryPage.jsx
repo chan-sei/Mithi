@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import Navbar from "../components/shared/Navbar";
+import Toast from "../components/shared/Toast";
 import { ordersApi, deliveryApi } from "../api/auth";
 
 const peso = (n) =>
@@ -89,9 +90,18 @@ export default function PurchaseHistoryPage() {
   const [cancellingId, setCancellingId] = useState(null);
 
   function loadOrders() {
+    setError("");
+    setAuthRequired(false);
     return ordersApi
       .list()
-      .then((res) => setOrders(normalizeOrders(res.data || [])))
+      .then((res) => {
+        if (!res.success) {
+          const failure = new Error(res.message || "Could not load your orders.");
+          failure.status = res.status;
+          throw failure;
+        }
+        setOrders(normalizeOrders(res.data || []));
+      })
       .catch((err) => {
         if (err.status === 401) setAuthRequired(true);
         else setError(err.message);
@@ -105,7 +115,12 @@ export default function PurchaseHistoryPage() {
   async function handleCancel(order) {
     setCancellingId(order.id);
     try {
-      await deliveryApi.cancel(order.order_no);
+      const result = await deliveryApi.cancel(order.order_no);
+      if (!result.success) {
+        const failure = new Error(result.message || "Could not cancel the order.");
+        failure.status = result.status;
+        throw failure;
+      }
       await loadOrders();
       setCancelOpenId(null);
       setToast({
@@ -123,6 +138,7 @@ export default function PurchaseHistoryPage() {
   return (
     <>
       <Navbar />
+      <Toast message={toast.message} type={toast.type} onClose={() => setToast({ message: "", type: "info" })} />
       <main
         style={{
           maxWidth: 1100,
@@ -161,7 +177,7 @@ export default function PurchaseHistoryPage() {
         {loading && (
           <p style={{ color: "var(--muted)" }}>Loading your orders…</p>
         )}
-        {error && <p style={{ color: "#E5484D" }}>{error}</p>}
+        {error && <div role="alert" style={{ color: "#E5484D" }}>{error} <button type="button" onClick={() => { setLoading(true); loadOrders().finally(() => setLoading(false)); }}>Try again</button></div>}
 
         {authRequired && (
           <div
@@ -217,7 +233,7 @@ export default function PurchaseHistoryPage() {
           {orders.map((order) => {
             const style = STATUS_STYLE[order.status] || STATUS_STYLE.pending;
             return (
-              <section
+              <details
                 key={order.id ?? order.order_no}
                 style={{
                   background: "#fff",
@@ -226,7 +242,7 @@ export default function PurchaseHistoryPage() {
                   overflow: "hidden",
                 }}
               >
-                <header
+                <summary
                   style={{
                     display: "flex",
                     justifyContent: "space-between",
@@ -236,6 +252,8 @@ export default function PurchaseHistoryPage() {
                     padding: "16px 24px",
                     background: "var(--cream)",
                     borderBottom: "1px solid #f0eade",
+                    cursor: "pointer",
+                    listStyle: "none",
                   }}
                 >
                   <div>
@@ -265,7 +283,8 @@ export default function PurchaseHistoryPage() {
                   >
                     {style.label}
                   </span>
-                </header>
+                  <span style={{ fontSize: 13, color: "var(--slate)", fontWeight: 700 }}>{peso(order.total)} · View details ▾</span>
+                </summary>
 
                 <div style={{ padding: 24 }}>
                   {order.items.map((it, i) => (
@@ -480,7 +499,7 @@ export default function PurchaseHistoryPage() {
                     </Link>
                   </div>
                 </div>
-              </section>
+              </details>
             );
           })}
         </div>

@@ -86,6 +86,7 @@ export default function DashboardPage() {
   const statsRef = useRef(null);
   const stockListRef = useRef(null);
   const busyOrderRef = useRef(null);
+  const loadingDataRef = useRef(false);
 
   const [pushBanner, setPushBanner] = useState("");
   const [bannerError, setBannerError] = useState(false);
@@ -133,12 +134,12 @@ export default function DashboardPage() {
     (effectiveStatus === "pending" || Boolean(location.state?.justSubmittedNow));
 
   const loadSellerData = useCallback(async (isBackground = false) => {
+    if (loadingDataRef.current) return;
+    loadingDataRef.current = true;
     try {
-      const [reports, orderResponse, productResponse, dashExtra] =
+      const [orderResponse, dashExtra] =
         await Promise.all([
-          sellerApi.reports().catch(() => null),
           sellerApi.orders().catch(() => null),
-          sellerApi.products({ page_size: 50 }).catch(() => null),
           fetch(DASHBOARD_ENDPOINT, {
             credentials: "include",
             headers: readAuthHeader(),
@@ -147,7 +148,19 @@ export default function DashboardPage() {
             .catch(() => null),
         ]);
 
-      const reportData = reports?.data || {};
+      let reportData = dashExtra?.success ? {
+        sales_total: dashExtra.data?.revenue,
+        order_count: dashExtra.data?.order_count,
+      } : {};
+      let productResponse = null;
+      if (!dashExtra?.success) {
+        const [reports, products] = await Promise.all([
+          sellerApi.reports().catch(() => null),
+          sellerApi.products({ page_size: 50 }).catch(() => null),
+        ]);
+        reportData = reports?.data || {};
+        productResponse = products;
+      }
       const dashRecentOrders = Array.isArray(dashExtra?.data?.recent_orders)
         ? dashExtra.data.recent_orders
         : [];
@@ -293,6 +306,8 @@ export default function DashboardPage() {
         statsRef.current.textContent =
           error?.message || "Could not load seller data.";
       }
+    } finally {
+      loadingDataRef.current = false;
     }
   }, []);
 
@@ -302,10 +317,10 @@ export default function DashboardPage() {
 
   useEffect(() => {
     const pollTimer = setInterval(() => {
-      if (!busyOrderRef.current) {
+      if (!document.hidden && !busyOrderRef.current) {
         loadSellerData(true);
       }
-    }, 8000);
+    }, 30000);
     return () => clearInterval(pollTimer);
   }, [loadSellerData]);
 
@@ -725,13 +740,14 @@ export default function DashboardPage() {
             Overview of your shop, sales analytics, product pricing, and orders.
           </p>
         </div>
-        <Link
-          to="/home"
-          className="btn-outline"
-          style={{ minWidth: 140, padding: "0 14px" }}
-        >
-          Go to Homepage
-        </Link>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+          <Link to="/seller/reports" className="btn-outline" style={{ padding: '0 14px' }}>
+            Payment Management
+          </Link>
+          <Link to="/home" className="btn-outline" style={{ minWidth: 140, padding: '0 14px' }}>
+            Go to Homepage
+          </Link>
+        </div>
         <span data-banner-mark></span>
       </section>
 

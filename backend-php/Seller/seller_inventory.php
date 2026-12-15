@@ -291,6 +291,9 @@ final class SellerProductApi
 
     private function csrfKey(): string
     {
+        if (getenv('APP_ENV') === 'production' && !getenv('APP_KEY')) {
+            throw new RuntimeException('APP_KEY must be configured in production.');
+        }
         $secret = getenv('APP_KEY')
             ?: getenv('CSRF_SECRET')
             ?: getenv('TIDB_PASSWORD')

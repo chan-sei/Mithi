@@ -53,7 +53,7 @@ export default function InventoryPage() {
       if (draftBtn) draftBtn.textContent = `Draft (${products.filter((p) => p.status === 'Draft').length})`;
       if (body) {
         body.innerHTML = rows.map((p) => (
-          `<tr><td>${escapeHtml(p.sku)}</td><td>${escapeHtml(p.name)}</td><td>${escapeHtml(p.description)}</td><td>${escapeHtml(p.category || '')}</td><td>${peso(p.price)}</td><td>${p.quantity}</td><td>${p.reorderLevel}</td><td>${p.reorderQty}</td><td>${pill(p.status)}</td><td><button type="button" class="edit-btn" data-edit-id="${Number(p.id)}">Edit<span class="sr-only"> ${escapeHtml(p.name)}</span></button></td></tr>`
+          `<tr><td>${escapeHtml(p.sku)}</td><td>${p.image && /^(https?:\/\/|\/product-images\/)/i.test(p.image) ? `<img src="${escapeHtml(p.image)}" alt="" loading="lazy" style="width:48px;height:48px;object-fit:cover;border-radius:8px;vertical-align:middle;margin-right:8px">` : ''}${escapeHtml(p.name)}</td><td>${escapeHtml(p.description)}</td><td>${escapeHtml(p.category || '')}</td><td>${peso(p.price)}</td><td>${p.quantity}</td><td>${p.reorderLevel}</td><td>${p.reorderQty}</td><td>${pill(p.status)}</td><td><button type="button" class="edit-btn" data-edit-id="${Number(p.id)}">Edit<span class="sr-only"> ${escapeHtml(p.name)}</span></button></td></tr>`
         )).join('');
       }
       if (empty) empty.hidden = rows.length > 0;

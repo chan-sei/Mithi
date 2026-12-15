@@ -924,7 +924,7 @@ export default function HomePage() {
 
   return (
     <>
-      <Navbar categories={categories} />
+      <Navbar categories={categories} deferRequests={!loaded} />
       <Toast
         message={toast.message}
         type={toast.type}

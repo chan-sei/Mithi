@@ -49,7 +49,7 @@ function readStoredCategorySlugs() {
   }
 }
 
-export default function Navbar({ cartCount = 0, username, categories: suppliedCategories }) {
+export default function Navbar({ cartCount = 0, username, categories: suppliedCategories, deferRequests = false }) {
   const [query,      setQuery]      = useState('');
   const [catOpen,    setCatOpen]    = useState(false);
   const [categories, setCategories] = useState([]);
@@ -101,10 +101,12 @@ export default function Navbar({ cartCount = 0, username, categories: suppliedCa
   }, [mobileNavOpen]);
 
   useEffect(() => {
+    if (deferRequests) return undefined;
     if (suppliedCategories) {
       setCategories(suppliedCategories);
       return undefined;
     }
+    if (!catOpen) return undefined;
     let cancelled = false;
     catalogApi.products({ per_page: 1 })
       .then(res => {
@@ -114,10 +116,11 @@ export default function Navbar({ cartCount = 0, username, categories: suppliedCa
         if (!cancelled) console.error('Unable to load product categories.', error);
       });
     return () => { cancelled = true; };
-  }, [suppliedCategories]);
+  }, [suppliedCategories, deferRequests, catOpen]);
 
   // The backend session is authoritative; local storage may contain an old display name.
   useEffect(() => {
+    if (deferRequests) return undefined;
     let cancelled = false;
     authApi.profile()
       .then(res => {
@@ -156,7 +159,7 @@ export default function Navbar({ cartCount = 0, username, categories: suppliedCa
         console.error('Unable to verify the account shown in the navigation bar.', error);
       });
     return () => { cancelled = true; };
-  }, []);
+  }, [deferRequests]);
 
   useEffect(() => {
     function onProfileUpdate(event) {
@@ -217,7 +220,7 @@ export default function Navbar({ cartCount = 0, username, categories: suppliedCa
 
   // Keep the cart badge in sync with the backend and with add/remove actions
   useEffect(() => {
-    if (!user) return undefined;
+    if (!user || deferRequests) return undefined;
     let cancelled = false;
     cartApi.get()
       .then(res => { if (!cancelled) setLiveCount(Number(res.data?.item_count) || 0); })
@@ -230,7 +233,7 @@ export default function Navbar({ cartCount = 0, username, categories: suppliedCa
       cancelled = true;
       window.removeEventListener('mithi:cart', onCart);
     };
-  }, [user]);
+  }, [user, deferRequests]);
 
   function goSearch(text) {
     const t = String(text || '').trim();

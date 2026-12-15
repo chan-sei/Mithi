@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-require_once __DIR__ . '/../Backend/database.php';
+require_once __DIR__ . '/../database.php';
 require_once __DIR__ . '/AdminAuth.php';
 
 final class AdminDashboardException extends RuntimeException
@@ -52,6 +52,91 @@ final class AdminDashboardRepository
         }
 
         return array_map('intval', $counts);
+    }
+
+    public function userCount(): array
+    {
+        $query = $this->database->query("
+            SELECT
+                (SELECT COUNT(*) FROM USERS WHERE LOWER(TRIM(user_Status)) = 'active') AS count,
+                (SELECT JSON_ARRAYAGG(JSON_OBJECT(
+                    'id', user_ID,
+                    'first_name', TRIM(user_FirstName ?? first_name ?? ''),
+                    'last_name', TRIM(user_LastName ?? last_name ?? ''),
+                    'email', user_Email,
+                    'role', LOWER(TRIM(user_Role)),
+                    'status', LOWER(TRIM(user_Status)),
+                    'created_at', user_CreatedAt
+                )) FROM (
+                    SELECT * FROM USERS WHERE LOWER(TRIM(user_Status)) = 'active'
+                    ORDER BY user_CreatedAt DESC LIMIT 10
+                ) t) AS recent
+        ");
+        $result = $query->fetch(PDO::FETCH_ASSOC);
+        $recent = $result['recent'] ? json_decode($result['recent'], true) : [];
+        return ['count' => (int) $result['count'], 'recent' => $recent];
+    }
+
+    public function sellerCount(): array
+    {
+        $query = $this->database->query("
+            SELECT
+                (SELECT COUNT(*)
+                   FROM SELLERS s
+                   INNER JOIN USERS u ON u.user_ID = s.user_ID
+                  WHERE LOWER(TRIM(u.user_Role)) = 'seller'
+                    AND LOWER(TRIM(u.user_Status)) = 'active') AS total,
+                (SELECT COUNT(*)
+                   FROM SELLER_APPLICATIONS
+                  WHERE application_Status = 'Pending') AS pending,
+                (SELECT JSON_ARRAYAGG(JSON_OBJECT(
+                    'id', s.seller_ID,
+                    'store_name', s.seller_StoreName,
+                    'store_email', s.seller_Email,
+                    'store_phone', s.seller_Phone,
+                    'city', s.seller_City,
+                    'province', s.seller_Province,
+                    'region', s.seller_Region,
+                    'status', 'active',
+                    'created_at', s.seller_RegDate
+                )) FROM (
+                    SELECT s.* FROM SELLERS s
+                    INNER JOIN USERS u ON u.user_ID = s.user_ID
+                    WHERE LOWER(TRIM(u.user_Role)) = 'seller'
+                      AND LOWER(TRIM(u.user_Status)) = 'active'
+                    ORDER BY s.seller_RegDate DESC LIMIT 10
+                ) t) AS recent
+        ");
+        $result = $query->fetch(PDO::FETCH_ASSOC);
+        $recent = $result['recent'] ? json_decode($result['recent'], true) : [];
+        return ['total' => (int) $result['total'], 'pending' => (int) $result['pending'], 'recent' => $recent];
+    }
+
+    public function productCount(): array
+    {
+        $query = $this->database->query("
+            SELECT
+                (SELECT COUNT(*)
+                   FROM PRODUCTS p
+                   LEFT JOIN SELLER_PRODUCT_SETTINGS ps ON ps.prod_ID = p.prod_ID
+                  WHERE COALESCE(p.is_deleted, 0) = 0
+                    AND COALESCE(ps.listing_Status, 'Active') = 'Active') AS count,
+                (SELECT JSON_ARRAYAGG(JSON_OBJECT(
+                    'id', p.prod_ID,
+                    'name', p.prod_Name,
+                    'price', p.prod_Price,
+                    'status', 'active',
+                    'store_id', p.seller_ID,
+                    'created_at', p.created_At
+                )) FROM (
+                    SELECT * FROM PRODUCTS
+                    WHERE COALESCE(is_deleted, 0) = 0
+                    ORDER BY created_At DESC LIMIT 10
+                ) t) AS recent
+        ");
+        $result = $query->fetch(PDO::FETCH_ASSOC);
+        $recent = $result['recent'] ? json_decode($result['recent'], true) : [];
+        return ['count' => (int) $result['count'], 'recent' => $recent];
     }
 
     public function salesTotals(string $from, string $toExclusive): array
@@ -194,6 +279,21 @@ final class AdminDashboardService
         return $this->repository->recentComplaints($this->limit($query));
     }
 
+    public function userCount(): array
+    {
+        return $this->repository->userCount();
+    }
+
+    public function sellerCount(): array
+    {
+        return $this->repository->sellerCount();
+    }
+
+    public function productCount(): array
+    {
+        return $this->repository->productCount();
+    }
+
     public function full(array $query): array
     {
         $this->dateRange($query);
@@ -311,6 +411,9 @@ final class AdminDashboardController
             'recent-orders' => $this->service->recentOrders($_GET),
             'recent-applications' => $this->service->recentApplications($_GET),
             'recent-complaints' => $this->service->recentComplaints($_GET),
+            'admin_user_count' => $this->service->userCount(),
+            'admin_seller_count' => $this->service->sellerCount(),
+            'admin_product_count' => $this->service->productCount(),
             default => throw new AdminDashboardException('Dashboard route not found.', 404),
         };
     }

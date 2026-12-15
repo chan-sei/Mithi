@@ -26,8 +26,16 @@ dist-ssr
 node_modules
 dist
 .env
+.env.*
 **/.env
+**/.env.*
 backend-php/.env
+staff-portal/back-end/config/settings.php
+.portal-integration/
+.edge-check-temp/
+.performance-check-temp/
+.claude/
+product-drafts/
 !.env.example
 !backend-php/.env.example
 

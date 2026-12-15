@@ -162,6 +162,9 @@ final class SessionManager
 {
     private function signingSecret(): string
     {
+        if (getenv('APP_ENV') === 'production' && !getenv('APP_KEY')) {
+            throw new RuntimeException('APP_KEY must be configured in production.');
+        }
         $secret = getenv('APP_KEY') ?: getenv('TIDB_PASSWORD') ?: getenv('DB_PASS') ?: 'mithi_fallback_secret_2026';
         return hash('sha256', 'mithi_auth_token_v1:' . $secret, true);
     }

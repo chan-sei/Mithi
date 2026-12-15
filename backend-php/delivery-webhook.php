@@ -7,7 +7,12 @@ require_once __DIR__ . '/OrderDeliveryUpdater.php';
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
 
-$expectedSecret = getenv('MITHI_WEBHOOK_SECRET') ?: 'MITHI_PARTNER_SECRET_2026';
+$expectedSecret = getenv('MITHI_WEBHOOK_SECRET');
+if (!$expectedSecret) {
+    http_response_code(503);
+    echo json_encode(['success' => false, 'message' => 'Delivery webhook is not configured.']);
+    exit;
+}
 $providedSecret = $_SERVER['HTTP_X_WEBHOOK_SECRET'] ?? '';
 
 if (!hash_equals($expectedSecret, $providedSecret)) {

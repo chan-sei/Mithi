@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-require_once __DIR__ . '/../Backend/Auth.php';
+require_once __DIR__ . '/../Auth.php';
 
 final class AdminAuthException extends RuntimeException
 {

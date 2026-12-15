@@ -294,11 +294,9 @@ try {
 
                 $orderId = (int) $order['id'];
                 $historyId = nextDeliveryId($pdo, 'order_status_history');
-                $pdo->prepare("UPDATE orders SET status = 'delivered', payment_status = 'paid', updated_at = NOW() WHERE id = :id")
+                $pdo->prepare("UPDATE orders SET status = 'delivered', updated_at = NOW() WHERE id = :id")
                     ->execute(['id' => $orderId]);
                 $pdo->prepare("UPDATE deliveries SET status = 'delivered', delivered_at = COALESCE(delivered_at, NOW()) WHERE order_id = :id")
-                    ->execute(['id' => $orderId]);
-                $pdo->prepare("UPDATE payments SET status = 'paid', paid_at = COALESCE(paid_at, NOW()) WHERE order_id = :id AND status = 'pending'")
                     ->execute(['id' => $orderId]);
                 $pdo->prepare("INSERT INTO order_status_history (id, order_id, status, note) VALUES (:id, :order_id, 'delivered', 'Confirmed received by customer')")
                     ->execute(['id' => $historyId, 'order_id' => $orderId]);

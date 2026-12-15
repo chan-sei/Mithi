@@ -3,7 +3,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import AppHeader from './AppHeader';
 import SellerSidebar from './SellerSidebar';
 import SellerFooter from './SellerFooter';
-import { authApi, sellerApi } from '../../api/auth';
+import { sellerApi } from '../../api/auth';
 
 export default function SellerShell({ children }) {
   const location = useLocation();
@@ -20,18 +20,13 @@ export default function SellerShell({ children }) {
   useEffect(() => {
     let cancelled = false;
     setAuthError('');
-    authApi.profile()
-      .then(async (response) => {
+    sellerApi.store()
+      .then((storeResponse) => {
         if (cancelled) return;
-        if (response.success === false && response.status !== 401) {
-          throw new Error(response.message || 'Could not verify your account. Please try again.');
-        }
-        if (response.user?.role !== 'seller') {
+        if (storeResponse.status === 401 || storeResponse.status === 403) {
           navigate('/seller/login', { replace: true });
           return;
         }
-        const storeResponse = await sellerApi.store();
-        if (cancelled) return;
         if (!storeResponse.success) throw new Error(storeResponse.message || 'Could not load your shop. Please try again.');
         if (!storeResponse.data?.store) {
           navigate('/seller/onboarding/shop', { replace: true });

@@ -578,6 +578,16 @@ final class CheckoutProcessor
                 if ($cartItems === [] || ($variantId !== null && $cartItems[0]['variant_id'] === null)) {
                     throw new CheckoutRejected('That product or option is no longer available.');
                 }
+                $flashTable = $this->conn->query("SHOW TABLES LIKE 'flash_sales'")->fetchColumn();
+                if ($flashTable !== false) {
+                    $flashStmt = $this->conn->prepare("SELECT flash_price, flash_stock FROM flash_sales WHERE product_id = :product_id AND status = 'active' AND flash_stock > 0 AND starts_at <= NOW() AND ends_at >= NOW() ORDER BY flash_price ASC, id DESC LIMIT 1");
+                    $flashStmt->execute(['product_id' => $productId]);
+                    $flash = $flashStmt->fetch();
+                    if ($flash && (float) $flash['flash_price'] > 0 && (float) $flash['flash_price'] < (float) $cartItems[0]['unit_price']) {
+                        $cartItems[0]['unit_price'] = (float) $flash['flash_price'];
+                        $cartItems[0]['stock'] = min((int) $cartItems[0]['stock'], (int) $flash['flash_stock']);
+                    }
+                }
             } else {
                 $itemsStmt->execute(['cart_id' => $cartId]);
                 $cartItems = $itemsStmt->fetchAll();

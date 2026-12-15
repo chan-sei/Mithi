@@ -4,6 +4,7 @@ const TOKEN_KEY = 'mithi_auth_token';
 const SELLER_TOKEN_KEY = 'mithi_seller_auth_token';
 const pendingProfiles = new Map();
 const catalogCache = new Map();
+const pendingReads = new Map();
 
 function sessionScope(path = '') {
   return path.startsWith('/Seller/') || window.location.pathname.startsWith('/seller/') ? 'seller' : 'customer';
@@ -26,7 +27,22 @@ async function getCsrfToken() {
   return res?.data?.csrf_token || res?.csrf_token || '';
 }
 
-async function request(path, { method = 'GET', body, formData, headers } = {}) {
+function request(path, options = {}) {
+  const method = options.method || 'GET';
+  if (method !== 'GET') {
+    if (options.body?.action !== 'profile') pendingReads.clear();
+    return executeRequest(path, options);
+  }
+  const scope = sessionScope(path);
+  const key = `${scope}:${getAuthToken(scope) || ''}:${path}`;
+  if (pendingReads.has(key)) return pendingReads.get(key);
+  const pending = executeRequest(path, options);
+  pendingReads.set(key, pending);
+  pending.finally(() => { if (pendingReads.get(key) === pending) pendingReads.delete(key); });
+  return pending;
+}
+
+async function executeRequest(path, { method = 'GET', body, formData, headers } = {}) {
   const scope = sessionScope(path);
   const token = getAuthToken(scope);
   const isReadOnly = method === 'GET' || body?.action === 'profile';

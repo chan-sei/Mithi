@@ -43,6 +43,15 @@ final class Database
 {
     private static ?PDO $connection = null;
 
+    public static function ensureFinancialTables(PDO $connection): void
+    {
+        $tables = $connection->query("SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ('payments', 'payment_verifications', 'refund_requests')")->fetchAll(PDO::FETCH_COLUMN);
+        $columns = $connection->query("SELECT column_name FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'payments' AND column_name IN ('reference_no', 'verified_by', 'verified_at', 'failure_reason')")->fetchAll(PDO::FETCH_COLUMN);
+        if (count($tables) !== 3 || count($columns) !== 4) {
+            throw new RuntimeException('The finance database migration has not been applied.');
+        }
+    }
+
     public static function connect(): PDO
     {
         if (self::$connection instanceof PDO) {

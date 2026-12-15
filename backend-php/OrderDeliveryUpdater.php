@@ -49,16 +49,14 @@ final class OrderDeliveryUpdater
             $orderId = (int) $order['id'];
             $customerUserId = (int) $order['user_id'];
 
-            // 1. Update orders table (auto-mark COD as paid on delivery)
+            // Delivery and payment are recorded separately.
             $pdo->prepare("
                 UPDATE orders
                 SET status = :status,
-                    payment_status = CASE WHEN :s_check = 'delivered' THEN 'paid' ELSE payment_status END,
                     updated_at = NOW()
                 WHERE id = :id
             ")->execute([
                 'status' => $newStatus,
-                's_check' => $newStatus,
                 'id' => $orderId,
             ]);
 
@@ -153,7 +151,11 @@ final class OrderDeliveryUpdater
 
     private static function pushToDispatchPortal(array $order, string $carrier): string
     {
-        $dispatchUrl = getenv('DISPATCH_API_URL') ?: 'http://127.0.0.1:8080/dispatch-api.php';
+        $dispatchUrl = getenv('DISPATCH_API_URL');
+        if (!$dispatchUrl && getenv('APP_ENV') === 'production') {
+            return 'not_configured';
+        }
+        $dispatchUrl = $dispatchUrl ?: 'http://127.0.0.1:8080/dispatch-api.php';
 
         $payload = json_encode([
             'action'         => 'register',
@@ -211,6 +213,8 @@ final class OrderDeliveryUpdater
             curl_setopt_array($ch, [
                 CURLOPT_POST => true,
                 CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_CONNECTTIMEOUT => 2,
+                CURLOPT_TIMEOUT => 4,
                 CURLOPT_POSTFIELDS => http_build_query([
                     'apikey' => $apiKey,
                     'number' => $phone,
