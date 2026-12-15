@@ -202,6 +202,72 @@ final class PaymentManagement
         ];
     }
 
+    public function sellerFinance(int $storeId): array
+    {
+        $query = $this->database->prepare("
+            SELECT o.id, o.order_no, o.created_at, o.status, o.payment_status, o.ship_name,
+                   pay.method, COALESCE(pay.reference_no, pay.reference) AS payment_reference,
+                   o.subtotal, o.discount, o.total, SUM(oi.subtotal) AS shop_subtotal,
+                   COALESCE(r.completed_refunds, 0) AS completed_refunds
+            FROM orders o
+            JOIN order_items oi ON oi.order_id = o.id
+            JOIN products pr ON pr.id = oi.product_id AND pr.store_id = :store_id
+            LEFT JOIN payments pay ON pay.id = (SELECT MAX(p2.id) FROM payments p2 WHERE p2.order_id = o.id)
+            LEFT JOIN (SELECT order_id, SUM(amount) AS completed_refunds
+                       FROM refund_requests WHERE status = 'completed' GROUP BY order_id) r ON r.order_id = o.id
+            GROUP BY o.id, o.order_no, o.created_at, o.status, o.payment_status, o.ship_name, pay.method, pay.reference_no, pay.reference,
+                     o.subtotal, o.discount, o.total, r.completed_refunds
+            ORDER BY o.created_at DESC, o.id DESC
+        ");
+        $query->execute(['store_id' => $storeId]);
+        $summary = ['paid_sales' => 0.0, 'pending_sales' => 0.0, 'refunds' => 0.0, 'commission' => 0.0, 'income' => 0.0, 'monthly_income' => 0.0, 'orders' => []];
+        $month = gmdate('Y-m');
+        foreach ($query->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $subtotal = (float) $row['subtotal'];
+            $shopSubtotal = (float) $row['shop_subtotal'];
+            $shopSales = max(0.0, round($shopSubtotal - ($subtotal > 0 ? (float) $row['discount'] * $shopSubtotal / $subtotal : 0), 2));
+            $orderTotal = (float) $row['total'];
+            $refund = min($shopSales, round($orderTotal > 0 ? (float) $row['completed_refunds'] * $shopSales / $orderTotal : 0, 2));
+            $paymentStatus = (string) $row['payment_status'];
+            $orderStatus = (string) $row['status'];
+            $isPaid = in_array($paymentStatus, ['paid', 'refunded'], true);
+            $eligible = $isPaid && $orderStatus === 'delivered';
+            $netSales = max(0.0, $shopSales - $refund);
+            $commission = $eligible ? round($netSales * self::COMMISSION_RATE, 2) : 0.0;
+            $income = $eligible ? round($netSales - $commission, 2) : 0.0;
+            if ($isPaid) $summary['paid_sales'] += $shopSales;
+            if (in_array($paymentStatus, ['pending', 'unpaid'], true) && $orderStatus !== 'cancelled') $summary['pending_sales'] += $shopSales;
+            $summary['refunds'] += $refund;
+            $summary['commission'] += $commission;
+            $summary['income'] += $income;
+            if (substr((string) $row['created_at'], 0, 7) === $month) $summary['monthly_income'] += $income;
+            $summary['orders'][] = ['order_no' => $row['order_no'], 'created_at' => $row['created_at'], 'payment_status' => $paymentStatus, 'order_status' => $orderStatus, 'customer_name' => $row['ship_name'], 'method' => $row['method'], 'reference' => $row['payment_reference'], 'sales' => $shopSales, 'refund' => $refund, 'commission' => $commission, 'income' => $income];
+        }
+        $refundQuery = $this->database->prepare("
+            SELECT r.id, r.order_id, r.status, r.reason, r.amount, r.requested_at,
+                   o.order_no, o.ship_name, o.subtotal, o.discount, o.total,
+                   SUM(oi.subtotal) AS shop_subtotal
+            FROM refund_requests r
+            JOIN orders o ON o.id = r.order_id
+            JOIN order_items oi ON oi.order_id = o.id
+            JOIN products pr ON pr.id = oi.product_id AND pr.store_id = :store_id
+            GROUP BY r.id, r.order_id, r.status, r.reason, r.amount, r.requested_at,
+                     o.order_no, o.ship_name, o.subtotal, o.discount, o.total
+            ORDER BY r.requested_at DESC, r.id DESC
+        ");
+        $refundQuery->execute(['store_id' => $storeId]);
+        $summary['refund_records'] = [];
+        foreach ($refundQuery->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $subtotal = (float) $row['subtotal'];
+            $shopSubtotal = (float) $row['shop_subtotal'];
+            $shopSales = max(0.0, $shopSubtotal - ($subtotal > 0 ? (float) $row['discount'] * $shopSubtotal / $subtotal : 0));
+            $share = (float) $row['total'] > 0 ? min($shopSales, round((float) $row['amount'] * $shopSales / (float) $row['total'], 2)) : 0.0;
+            $summary['refund_records'][] = ['id' => (int) $row['id'], 'order_no' => $row['order_no'], 'customer_name' => $row['ship_name'], 'status' => $row['status'], 'reason' => $row['reason'], 'requested_at' => $row['requested_at'], 'amount' => $share];
+        }
+        foreach (['paid_sales', 'pending_sales', 'refunds', 'commission', 'income', 'monthly_income'] as $key) $summary[$key] = round($summary[$key], 2);
+        return $summary;
+    }
+
     public function earnings(?int $storeId): array
     {
         $parameters = [];
@@ -626,13 +692,16 @@ try {
 
     if ($method === 'GET') {
         $action = trim((string) ($_GET['action'] ?? 'history'));
-        if ($action === 'history' && $user['role'] === 'customer') {
+        if ($action === 'history' && in_array($user['role'], ['customer', 'seller'], true)) {
             paymentRespond(200, ['success' => true, 'data' => $service->history($user['id'])]);
         }
-        if ($action === 'earnings' && $user['role'] === 'seller') {
+        if (in_array($action, ['earnings', 'seller_finance'], true) && $user['role'] === 'seller') {
             $storeQuery = $database->prepare('SELECT id FROM stores WHERE owner_id = :owner_id LIMIT 1');
             $storeQuery->execute(['owner_id' => $user['id']]);
             $storeId = $storeQuery->fetchColumn();
+            if ($action === 'seller_finance') {
+                paymentRespond(200, ['success' => true, 'data' => $service->sellerFinance($storeId === false ? -1 : (int) $storeId)]);
+            }
             if ($storeId === false) {
                 paymentRespond(200, ['success' => true, 'data' => $service->earnings(-1)]);
             }
@@ -652,7 +721,7 @@ try {
                 paymentRespond(200, ['success' => true, 'data' => $service->summary($_GET)]);
             }
         }
-        if ($action === 'refunds' && $user['role'] === 'customer') {
+        if ($action === 'refunds' && in_array($user['role'], ['customer', 'seller'], true)) {
             paymentRespond(200, ['success' => true, 'data' => $service->refunds($user['id'], false)]);
         }
         throw new PaymentManagementException(403, 'You are not allowed to view this financial information.');
@@ -667,7 +736,7 @@ try {
         throw new PaymentManagementException(400, 'Send a valid JSON request.');
     }
     $action = trim((string) ($input['action'] ?? ''));
-    if ($action === 'request_refund' && $user['role'] === 'customer') {
+    if ($action === 'request_refund' && in_array($user['role'], ['customer', 'seller'], true)) {
         paymentRespond(201, [
             'success' => true,
             'data' => $service->requestRefund($user['id'], $input),

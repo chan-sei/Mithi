@@ -1,9 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import Navbar from "../components/shared/Navbar";
-import Footer from "../components/shared/Footer";
-import Toast from "../components/shared/Toast";
-import { ordersApi, deliveryApi, financeApi } from "../api/auth";
+import { ordersApi, deliveryApi } from "../api/auth";
 
 const peso = (n) =>
   "₱" + Number(n).toLocaleString("en-PH", { minimumFractionDigits: 2 });
@@ -89,13 +87,6 @@ export default function PurchaseHistoryPage() {
   const [toast, setToast] = useState({ message: "", type: "info" });
   const [cancelOpenId, setCancelOpenId] = useState(null);
   const [cancellingId, setCancellingId] = useState(null);
-  const [payments, setPayments] = useState([]);
-  const [paymentsLoading, setPaymentsLoading] = useState(true);
-  const [expandedPaymentId, setExpandedPaymentId] = useState(null);
-  const [refundPaymentId, setRefundPaymentId] = useState(null);
-  const [refundAmount, setRefundAmount] = useState("");
-  const [refundReason, setRefundReason] = useState("");
-  const [refundSubmitting, setRefundSubmitting] = useState(false);
 
   function loadOrders() {
     return ordersApi
@@ -109,31 +100,7 @@ export default function PurchaseHistoryPage() {
 
   useEffect(() => {
     loadOrders().finally(() => setLoading(false));
-    financeApi.history()
-      .then((res) => setPayments(Array.isArray(res.data) ? res.data : []))
-      .catch((err) => {
-        if (err.status === 401) setAuthRequired(true);
-        else setError(err.message);
-      })
-      .finally(() => setPaymentsLoading(false));
   }, []);
-
-  async function submitRefund(paymentId) {
-    setRefundSubmitting(true);
-    try {
-      await financeApi.requestRefund(paymentId, refundAmount, refundReason);
-      const res = await financeApi.history();
-      setPayments(Array.isArray(res.data) ? res.data : []);
-      setRefundPaymentId(null);
-      setRefundAmount("");
-      setRefundReason("");
-      setToast({ message: "Refund request submitted for review.", type: "success" });
-    } catch (err) {
-      setToast({ message: err.message || "Could not submit your refund request.", type: "error" });
-    } finally {
-      setRefundSubmitting(false);
-    }
-  }
 
   async function handleCancel(order) {
     setCancellingId(order.id);
@@ -156,11 +123,6 @@ export default function PurchaseHistoryPage() {
   return (
     <>
       <Navbar />
-      <Toast
-        message={toast.message}
-        type={toast.type}
-        onClose={() => setToast({ message: "", type: "info" })}
-      />
       <main
         style={{
           maxWidth: 1100,
@@ -195,128 +157,6 @@ export default function PurchaseHistoryPage() {
         >
           Purchase History
         </h1>
-
-        <section
-          aria-labelledby="payment-history-title"
-          style={{ marginBottom: 28, padding: 20, background: "#fff", border: "1px solid #f0eade", borderRadius: 16 }}
-        >
-          <h2 id="payment-history-title" style={{ color: "var(--slate)", fontSize: 18, fontWeight: 800, marginBottom: 12 }}>
-            Payment history
-          </h2>
-          {paymentsLoading ? (
-            <p style={{ color: "var(--muted)" }}>Loading payments…</p>
-          ) : payments.length === 0 ? (
-            <p style={{ color: "var(--muted)" }}>No payment transactions yet.</p>
-          ) : (
-            <div style={{ display: "grid", gap: 12 }}>
-              {payments.map((payment) => {
-                const refundable = (payment.refunds || [])
-                  .filter((refund) => ["pending", "approved", "completed"].includes(refund.status))
-                  .reduce((sum, refund) => sum + Number(refund.amount || 0), 0);
-                const remaining = Math.max(0, Number(payment.amount) - refundable);
-                const canRequest = payment.status === "paid"
-                  && ["delivered", "cancelled"].includes(payment.order_status)
-                  && remaining > 0;
-                const expanded = expandedPaymentId === payment.payment_id;
-                const isDemo = ["gcash", "maya"].includes(payment.method) && /^MTH-(GC|MY)-/.test(String(payment.reference_no || ""));
-                return (
-                  <article key={payment.payment_id} style={{ padding: 14, border: "1px solid #f0eade", borderRadius: 12 }}>
-                    <button type="button" aria-expanded={expanded} aria-controls={`payment-details-${payment.payment_id}`} onClick={() => setExpandedPaymentId(expanded ? null : payment.payment_id)} style={{ display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", width: "100%", border: 0, padding: 0, background: "transparent", textAlign: "left", cursor: "pointer", font: "inherit" }}>
-                      <div>
-                        <strong style={{ color: "var(--slate)" }}>{payment.order_no}</strong>
-                        <div style={{ color: "var(--muted)", fontSize: 12, marginTop: 3 }}>
-                          {String(payment.method || "").toUpperCase()} · {payment.reference_no || "No reference"} · {dateFmt(payment.created_at)}
-                        </div>
-                      </div>
-                      <div style={{ textAlign: "right" }}>
-                        <strong style={{ color: "var(--slate)" }}>{peso(payment.amount)}</strong>
-                        <div style={{ color: payment.status === "paid" ? "#2f8a68" : "var(--muted)", fontSize: 12, textTransform: "capitalize" }}>
-                          {payment.status}
-                        </div>
-                      </div>
-                    </button>
-                    {expanded && (
-                      <div id={`payment-details-${payment.payment_id}`} style={{ marginTop: 14, paddingTop: 14, borderTop: "1px solid #f0eade", fontSize: 13 }}>
-                        <h3 style={{ color: "var(--slate)", fontWeight: 800, marginBottom: 10 }}>Payment details</h3>
-                        <dl style={{ display: "grid", gridTemplateColumns: "minmax(110px, 1fr) minmax(0, 2fr)", gap: "8px 12px", overflowWrap: "anywhere" }}>
-                          <dt>Order number</dt><dd>{payment.order_no}</dd>
-                          <dt>Payment method</dt><dd>{String(payment.method || "—").toUpperCase()}</dd>
-                          <dt>Amount</dt><dd>{peso(payment.amount)}</dd>
-                          <dt>Payment status</dt><dd style={{ textTransform: "capitalize" }}>{payment.status || "Unknown"}</dd>
-                          <dt>Order status</dt><dd style={{ textTransform: "capitalize" }}>{String(payment.order_status || "Unknown").replace(/_/g, " ")}</dd>
-                          <dt>Reference ID</dt><dd>{payment.reference_no || "Not available"}</dd>
-                          <dt>Order date</dt><dd>{dateFmt(payment.created_at)}</dd>
-                          <dt>Paid date</dt><dd>{payment.paid_at ? dateFmt(payment.paid_at) : "Not available"}</dd>
-                        </dl>
-                        {import.meta.env.DEV && isDemo && ["pending", "failed"].includes(payment.status) && (
-                          <Link to={`/wallet-demo/${payment.order_id}`} style={{ display: "inline-block", color: "#28764a", fontWeight: 700, marginTop: 10 }}>Continue payment</Link>
-                        )}
-                      </div>
-                    )}
-                    {payment.refunds?.map((refund) => (
-                      <p key={refund.id} style={{ color: "var(--muted)", fontSize: 12, margin: "8px 0 0" }}>
-                        Refund {peso(refund.amount)} · {refund.status}{refund.provider_reference ? ` · Ref ${refund.provider_reference}` : ""}
-                      </p>
-                    ))}
-                    {canRequest && refundPaymentId !== payment.payment_id && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setRefundPaymentId(payment.payment_id);
-                          setRefundAmount(remaining.toFixed(2));
-                        }}
-                        style={{ marginTop: 10, padding: "7px 14px", border: "1px solid #f0eade", borderRadius: 999, color: "var(--slate)", background: "#fff", fontWeight: 700, cursor: "pointer" }}
-                      >
-                        Request refund
-                      </button>
-                    )}
-                    {refundPaymentId === payment.payment_id && (
-                      <form
-                        onSubmit={(event) => {
-                          event.preventDefault();
-                          submitRefund(payment.payment_id);
-                        }}
-                        style={{ display: "grid", gap: 8, maxWidth: 420, marginTop: 12 }}
-                      >
-                        <label style={{ fontSize: 12, color: "var(--slate)" }}>
-                          Amount to refund (up to {peso(remaining)})
-                          <input
-                            type="number"
-                            min="0.01"
-                            max={remaining.toFixed(2)}
-                            step="0.01"
-                            required
-                            value={refundAmount}
-                            onChange={(event) => setRefundAmount(event.target.value)}
-                            style={{ display: "block", width: "100%", marginTop: 4, padding: 9, border: "1px solid #d0d5dd", borderRadius: 8 }}
-                          />
-                        </label>
-                        <label style={{ fontSize: 12, color: "var(--slate)" }}>
-                          Reason
-                          <textarea
-                            required
-                            maxLength={500}
-                            value={refundReason}
-                            onChange={(event) => setRefundReason(event.target.value)}
-                            style={{ display: "block", width: "100%", minHeight: 72, marginTop: 4, padding: 9, border: "1px solid #d0d5dd", borderRadius: 8 }}
-                          />
-                        </label>
-                        <div style={{ display: "flex", gap: 8 }}>
-                          <button type="submit" disabled={refundSubmitting} className="buy">
-                            {refundSubmitting ? "Submitting…" : "Submit request"}
-                          </button>
-                          <button type="button" onClick={() => setRefundPaymentId(null)} disabled={refundSubmitting} style={{ padding: "8px 14px", border: 0, borderRadius: 999, background: "#f0eade", cursor: "pointer" }}>
-                            Cancel
-                          </button>
-                        </div>
-                      </form>
-                    )}
-                  </article>
-                );
-              })}
-            </div>
-          )}
-        </section>
 
         {loading && (
           <p style={{ color: "var(--muted)" }}>Loading your orders…</p>
@@ -645,7 +485,6 @@ export default function PurchaseHistoryPage() {
           })}
         </div>
       </main>
-      <Footer />
     </>
   );
 }

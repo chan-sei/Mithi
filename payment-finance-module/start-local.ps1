@@ -33,7 +33,9 @@ if ($Mode -eq 'finance') {
         $env:DB_PASSWORD = '0'
         $env:APP_ENV = 'local'
         $env:MITHI_GCASH_DEMO = '1'
-        $phpArgs = @('-d', "session.save_path=$env:TEMP", '-S', "127.0.0.1:$backendPort", '-t', 'backend-php')
+        $sessionPath = 'C:\xampp\tmp'
+        if (-not (Test-Path -LiteralPath $sessionPath)) { throw 'XAMPP session directory was not found: C:\xampp\tmp' }
+        $phpArgs = @('-d', "session.save_path=$sessionPath", '-S', "127.0.0.1:$backendPort", '-t', 'backend-php')
         Start-Process -FilePath $phpPath -ArgumentList $phpArgs -WorkingDirectory $projectDir -WindowStyle Hidden
     } else {
         Write-Warning 'Port 18144 is already in use. Confirm that it is your local finance backend with demo mode enabled before signing in.'

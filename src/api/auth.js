@@ -1,16 +1,23 @@
-
 export const API_BASE = import.meta.env.DEV ? '/api' : (import.meta.env.VITE_API_URL || 'https://mithi-kgae.onrender.com');
 const PENDING_CART_KEY = 'mithi_pending_cart';
 const TOKEN_KEY = 'mithi_auth_token';
+const SELLER_TOKEN_KEY = 'mithi_seller_auth_token';
+const pendingProfiles = new Map();
+const catalogCache = new Map();
 
-export function getAuthToken() {
-  try { return localStorage.getItem(TOKEN_KEY); } catch { return null; }
+function sessionScope(path = '') {
+  return path.startsWith('/Seller/') || window.location.pathname.startsWith('/seller/') ? 'seller' : 'customer';
 }
 
-export function setAuthToken(token) {
+export function getAuthToken(scope = sessionScope()) {
+  try { return localStorage.getItem(scope === 'seller' ? SELLER_TOKEN_KEY : TOKEN_KEY); } catch { return null; }
+}
+
+export function setAuthToken(token, scope = sessionScope()) {
   try {
-    if (token) localStorage.setItem(TOKEN_KEY, token);
-    else localStorage.removeItem(TOKEN_KEY);
+    const key = scope === 'seller' ? SELLER_TOKEN_KEY : TOKEN_KEY;
+    if (token) localStorage.setItem(key, token);
+    else localStorage.removeItem(key);
   } catch { /* storage unavailable */ }
 }
 
@@ -20,21 +27,40 @@ async function getCsrfToken() {
 }
 
 async function request(path, { method = 'GET', body, formData, headers } = {}) {
-  const token = getAuthToken();
+  const scope = sessionScope(path);
+  const token = getAuthToken(scope);
+  const isReadOnly = method === 'GET' || body?.action === 'profile';
+  const controller = isReadOnly ? new AbortController() : null;
+  const timeout = controller ? setTimeout(() => controller.abort(), 30000) : null;
   const opts = {
     method,
     credentials: 'include',
+    ...(controller ? { signal: controller.signal } : {}),
     headers: {
       ...(body ? { 'Content-Type': 'application/json' } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(scope === 'seller' ? { 'X-Mithi-Session': 'seller' } : {}),
       ...headers,
     },
   };
   if (formData) opts.body = formData;
   else if (body) opts.body = JSON.stringify(body);
+  if (method !== 'GET' && body?.action !== 'profile') catalogCache.clear();
 
-  const res = await fetch(`${API_BASE}${path}`, opts);
-  const rawText = await res.text();
+  let res;
+  let rawText = '';
+  try {
+    res = await fetch(`${API_BASE}${path}`, opts);
+    rawText = await res.text();
+  } catch (err) {
+    return {
+      success: false,
+      message: controller?.signal.aborted ? 'The request took too long. Please try again.' : (err instanceof Error && err.message ? err.message : 'Network request failed.'),
+    };
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+
   let data = {};
   if (rawText) {
     try {
@@ -47,12 +73,13 @@ async function request(path, { method = 'GET', body, formData, headers } = {}) {
   if (!res.ok && typeof data.success === 'undefined') {
     data.success = false;
   }
+  if (!res.ok) data.status = res.status;
 
   if (data?.token) {
-    setAuthToken(data.token);
+    setAuthToken(data.token, scope);
   }
   if (body?.action === 'logout') {
-    setAuthToken(null);
+    setAuthToken(null, scope);
   }
 
   return data;
@@ -85,13 +112,8 @@ export function takePendingCart() {
 /* ── Auth (login.php, mithi.php) ─────────────────────────────────────── */
 export const authApi = {
   login: async (email, password) => {
-    const result = await request('/login.php', {
-      method: 'POST',
-      body: { action: 'login', identifier: email, email, password },
-    });
-    if (!result?.success || !result.user) {
-      throw new Error(result?.message || 'Unable to log in. Check your email and password.');
-    }
+    const result = await request('/login.php', { method: 'POST', body: { action: 'login', identifier: email, email, password } });
+    if (!result?.success || !result.user) throw new Error(result?.message || 'Unable to log in. Check your email and password.');
     return result;
   },
 
@@ -104,8 +126,15 @@ export const authApi = {
   logout: () =>
     request('/login.php', { method: 'POST', body: { action: 'logout' } }),
 
-  profile: () =>
-    request('/login.php', { method: 'POST', body: { action: 'profile' } }),
+  profile: () => {
+    const scope = sessionScope();
+    if (!pendingProfiles.has(scope)) {
+      const pending = request('/login.php', { method: 'POST', body: { action: 'profile' } });
+      pendingProfiles.set(scope, pending);
+      pending.finally(() => { if (pendingProfiles.get(scope) === pending) pendingProfiles.delete(scope); });
+    }
+    return pendingProfiles.get(scope);
+  },
 
   verifyProfile: (fields) =>
     request('/login.php', { method: 'POST', body: { action: 'verify_profile', ...fields } }),
@@ -212,7 +241,16 @@ export const catalogApi = {
     const qs = new URLSearchParams(
       Object.fromEntries(Object.entries(params).filter(([, v]) => v !== '' && v != null))
     ).toString();
-    return request(`/product_listing.php${qs ? `?${qs}` : ''}`);
+    const key = `/product_listing.php${qs ? `?${qs}` : ''}`;
+    const cached = catalogCache.get(key);
+    if (cached && cached.expires > Date.now()) return cached.promise;
+    const entry = { expires: Date.now() + 10000 };
+    entry.promise = request(key).then(result => {
+      if (result.success === false && catalogCache.get(key) === entry) catalogCache.delete(key);
+      return result;
+    });
+    catalogCache.set(key, entry);
+    return entry.promise;
   },
   product: (id) => request(`/product_listing.php?id=${encodeURIComponent(id)}`),
   store: (id) => request(`/product_listing.php?store_id=${encodeURIComponent(id)}`),
@@ -318,6 +356,7 @@ export const financeApi = {
   salesTrend: () => financialRequest('/payments.php?action=sales_trend', { method: 'GET' }),
   history: () => financialRequest('/payments.php?action=history', { method: 'GET' }),
   earnings: () => financialRequest('/payments.php?action=earnings', { method: 'GET' }),
+  sellerFinance: () => financialRequest('/payments.php?action=seller_finance', { method: 'GET' }),
   adminPayments: (status = '') => {
     const qs = new URLSearchParams({ action: 'payments', ...(status ? { status } : {}) }).toString();
     return financialRequest(`/payments.php?${qs}`, { method: 'GET' });

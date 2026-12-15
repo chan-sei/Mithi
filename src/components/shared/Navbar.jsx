@@ -49,7 +49,7 @@ function readStoredCategorySlugs() {
   }
 }
 
-export default function Navbar({ cartCount = 0, username }) {
+export default function Navbar({ cartCount = 0, username, categories: suppliedCategories }) {
   const [query,      setQuery]      = useState('');
   const [catOpen,    setCatOpen]    = useState(false);
   const [categories, setCategories] = useState([]);
@@ -101,6 +101,10 @@ export default function Navbar({ cartCount = 0, username }) {
   }, [mobileNavOpen]);
 
   useEffect(() => {
+    if (suppliedCategories) {
+      setCategories(suppliedCategories);
+      return undefined;
+    }
     let cancelled = false;
     catalogApi.products({ per_page: 1 })
       .then(res => {
@@ -110,7 +114,7 @@ export default function Navbar({ cartCount = 0, username }) {
         if (!cancelled) console.error('Unable to load product categories.', error);
       });
     return () => { cancelled = true; };
-  }, []);
+  }, [suppliedCategories]);
 
   // The backend session is authoritative; local storage may contain an old display name.
   useEffect(() => {
@@ -118,6 +122,11 @@ export default function Navbar({ cartCount = 0, username }) {
     authApi.profile()
       .then(res => {
         if (cancelled || !res.user) return;
+        if (String(res.user.role || '').toLowerCase() === 'seller') {
+          setUser(null);
+          try { localStorage.removeItem('mithi_user'); } catch { /* storage unavailable */ }
+          return;
+        }
         const nextUser = {
           ...(readStoredUser() || {}),
           id: res.user.id,

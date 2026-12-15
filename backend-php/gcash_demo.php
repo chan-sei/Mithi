@@ -22,8 +22,8 @@ try {
     $userQuery = $db->prepare('SELECT role, status FROM users WHERE id = ? LIMIT 1');
     $userQuery->execute([$userId]);
     $user = $userQuery->fetch();
-    if (!$user || strtolower((string) $user['role']) !== 'customer' || strtolower((string) $user['status']) !== 'active') {
-        walletDemoReply(403, ['success' => false, 'message' => 'Only active customers can use demo payments.']);
+    if (!$user || !in_array(strtolower((string) $user['role']), ['customer', 'seller'], true) || strtolower((string) $user['status']) !== 'active') {
+        walletDemoReply(403, ['success' => false, 'message' => 'Only active customer or seller accounts can use demo payments.']);
     }
     $method = $_SERVER['REQUEST_METHOD'] ?? '';
     if (!in_array($method, ['GET', 'POST'], true)) walletDemoReply(405, ['success' => false, 'message' => 'Method not allowed.']);

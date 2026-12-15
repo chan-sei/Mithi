@@ -8,13 +8,13 @@ This folder contains the payment and finance module snapshot and local launcher.
 - `src/pages/AdminFinancePage.jsx`: finance administration interface.
 - `src/pages/CheckoutPage.jsx`, `PurchaseHistoryPage.jsx` and `src/seller-pages/pages/ReportsPage.jsx`: shared pages containing payment integrations.
 - `src/api/auth.js`, `src/App.jsx`, `src/pages/LoginPage.jsx`, `backend-php/checkout.php`, `OrderDeliveryUpdater.php` and `delivery_tracking.php`: shared integration files, included for context. They also contain functionality belonging to other modules.
-- `../config/payment_finance_migration.sql`: active additive finance database migration.
+- `../config/payment_finance_migration.sql`: consolidated additive finance schema migration, including the local demo-wallet attempts table.
 - `config/local_finance_schema.sql`: minimal development schema; it does not support full checkout.
 - `database-integration.patch`: historical snapshot of finance-related changes to the shared database connection; do not apply it over the active file.
 
 ## Database and integration
 
-The migration targets the supplied `mithi_v2` schema (MySQL 8.0.46) and expects its existing `payments`, `orders`, and `users` tables. Import the v2 schema into a local test database, select it, and run the active migration before testing checkout or payments. Back up any existing database first. No database has been imported or modified by these changes.
+The migration targets the supplied `mithi_v2` schema (MySQL 8.0.46) and expects its existing `payments`, `orders`, and `users` tables. Import the v2 schema into a local test database, select it, and run the active migration before testing checkout or payments. Back up any existing database first. The migration contains schema changes, not local test accounts, products, orders, or payment data. Seller finance reports are calculated by the application from existing order, payment and refund records; they do not require a separate seller-finance table. Creating the demo-wallet attempts table does not enable demo mode or connect to a real payment provider.
 
 This is not a standalone application: authentication, database connection, shared UI, routes, checkout, orders and delivery remain dependencies of the main project. The copied files retain their original paths relative to the project root, so they can be compared with their originals. Avoid replacing whole shared files blindly, since other modules may change them.
 
@@ -30,7 +30,7 @@ The module snapshot includes `backend-php/gcash_demo.php`, `backend-php/gcash_de
 
 Matching wallet files have also been integrated into the main application. Future changes made only inside this snapshot need to be merged deliberately into the matching main-project files; do not replace shared files wholesale. The PHP endpoint depends on the main app's `database.php` and `Auth.php`.
 
-Before using the local demo, back up a complete compatible database and apply `config/gcash_demo_migration.sql` to it. The previously inspected local `mithi_v2` database was missing the orders and payments tables; the minimal finance schema in this folder is not sufficient for checkout. Run the backend with `APP_ENV=local` and `MITHI_GCASH_DEMO=1` and a loopback client connection; the demo endpoint is disabled otherwise. Never enable those switches in production or expose the local demo server via a reverse proxy. The frontend demo selection appears only in Vite development mode. An active customer account is required.
+Before using the local demo, back up a complete compatible database and apply the consolidated finance migration, which includes the demo-wallet table. The separate `config/gcash_demo_migration.sql` is retained for a database that already has the finance schema but lacks that table. The previously inspected local `mithi_v2` database was missing the orders and payments tables; the minimal finance schema in this folder is not sufficient for checkout. Run the backend with `APP_ENV=local` and `MITHI_GCASH_DEMO=1` and a loopback client connection; the demo endpoint is disabled otherwise. Never enable those switches in production or expose the local demo server via a reverse proxy. The frontend demo selection appears only in Vite development mode. An active customer or seller account is required.
 
 The demo records a unique reference and pending attempt at checkout, verifies or fails the latest attempt transactionally, and allows retry without creating a second order. Purchase History links to the saved demo receipt. Simulated payments never contact GCash or Maya or transfer money.
 

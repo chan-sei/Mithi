@@ -10,6 +10,7 @@ export default function SellerShell({ children }) {
   const navigate = useNavigate();
   const [ready, setReady] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [retry, setRetry] = useState(0);
   const [storeName, setStoreName] = useState('');
   const isAddProductPage = location.pathname.startsWith('/seller/products/add');
   const page = isAddProductPage
@@ -18,18 +19,20 @@ export default function SellerShell({ children }) {
 
   useEffect(() => {
     let cancelled = false;
+    setAuthError('');
     authApi.profile()
       .then(async (response) => {
         if (cancelled) return;
+        if (response.success === false && response.status !== 401) {
+          throw new Error(response.message || 'Could not verify your account. Please try again.');
+        }
         if (response.user?.role !== 'seller') {
           navigate('/seller/login', { replace: true });
           return;
         }
         const storeResponse = await sellerApi.store();
         if (cancelled) return;
-        if (!storeResponse.success) {
-          throw new Error(storeResponse.message || 'Could not load your shop.');
-        }
+        if (!storeResponse.success) throw new Error(storeResponse.message || 'Could not load your shop. Please try again.');
         if (!storeResponse.data?.store) {
           navigate('/seller/onboarding/shop', { replace: true });
           return;
@@ -46,7 +49,7 @@ export default function SellerShell({ children }) {
         setAuthError(error.message || 'Seller Center is temporarily unavailable.');
       });
     return () => { cancelled = true; };
-  }, [navigate]);
+  }, [navigate, retry]);
 
   return (
     <>
@@ -81,7 +84,10 @@ export default function SellerShell({ children }) {
             background: 'var(--cream, #f8f6f1)',
           }}
         >
-          <p className="panel">{authError || 'Loading Seller Center…'}</p>
+          <div className="panel">
+            <p>{authError || 'Loading Seller Center… This may take a moment.'}</p>
+            {authError && <button type="button" onClick={() => setRetry(value => value + 1)}>Try again</button>}
+          </div>
         </main>
       )}
     </>

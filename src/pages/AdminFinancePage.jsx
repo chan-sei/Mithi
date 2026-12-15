@@ -17,7 +17,7 @@ function csvCell(value) {
   return `"${String(value ?? "").replaceAll('"', '""')}"`;
 }
 
-function SalesTrend({ rows }) {
+export function SalesTrend({ rows, latestFirst = false, scope = 'All payment statuses', description = 'Grouped by order date (UTC) and current payment status. Amounts include shipping and simulated payments; unpaid, failed and refunded amounts are not revenue.' }) {
   const [range, setRange] = useState('30');
   const statuses = ['paid', 'pending', 'failed', 'refunded', 'cancelled', 'other'];
   const colors = { paid: '#45e4ad', pending: '#f5be59', failed: '#ff7186', refunded: '#a78bfa', cancelled: '#8ba2b4', other: '#6ca8ff' };
@@ -45,10 +45,10 @@ function SalesTrend({ rows }) {
   return (
     <section aria-labelledby="sales-trend-title" style={{ marginBottom: 24, padding: 'clamp(18px,3vw,28px)', borderRadius: 20, color: '#eaf6f5', border: '1px solid #28464b', background: 'radial-gradient(circle at top right, #164c4a 0%, #10282f 36%, #101b2a 100%)', boxShadow: '0 12px 30px rgba(15,40,40,.16)' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 14, flexWrap: 'wrap', alignItems: 'start' }}>
-        <div><p style={{ color: '#72e7c4', letterSpacing: '.12em', fontSize: 10, fontWeight: 800 }}>TRANSACTION ANALYTICS</p><h2 id="sales-trend-title" style={{ fontSize: 21, fontWeight: 800, marginTop: 4 }}>Sales tracker</h2><p style={{ color: '#aac5c7', fontSize: 12, marginTop: 6 }}>All payment statuses · {count.toLocaleString()} transactions</p></div>
+        <div><p style={{ color: '#72e7c4', letterSpacing: '.12em', fontSize: 10, fontWeight: 800 }}>TRANSACTION ANALYTICS</p><h2 id="sales-trend-title" style={{ fontSize: 21, fontWeight: 800, marginTop: 4 }}>Sales tracker</h2><p style={{ color: '#aac5c7', fontSize: 12, marginTop: 6 }}>{scope} · {count.toLocaleString()} transactions</p></div>
         <label style={{ color: '#aac5c7', fontSize: 12 }}>Period <select aria-label="Sales tracker period" value={range} onChange={(e) => setRange(e.target.value)} style={{ marginLeft: 8, color: '#eaf6f5', background: '#142e35', border: '1px solid #41636a', borderRadius: 9, padding: '8px 10px' }}><option value="30">Last 30 days</option><option value="90">Last 90 days</option><option value="all">All time</option></select></label>
       </div>
-      <p style={{ color: '#aac5c7', fontSize: 12, marginTop: 12 }}>Grouped by order date (UTC) and current payment status. Amounts include shipping and simulated payments; unpaid, failed and refunded amounts are not revenue.</p>
+      <p style={{ color: '#aac5c7', fontSize: 12, marginTop: 12 }}>{description}</p>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(125px,1fr))', gap: 8, marginTop: 16 }}>
         {statuses.filter((status) => status !== 'other' || totals.other !== 0 || days.some((day) => day.counts.other)).map((status) => <div key={status} style={{ background: '#ffffff0b', border: '1px solid #ffffff18', borderRadius: 12, padding: 11 }}><span style={{ color: colors[status], textTransform: 'capitalize', fontSize: 12 }}>{status}</span><strong style={{ display: 'block', marginTop: 6, fontSize: 15, overflowWrap: 'anywhere' }}>{peso(totals[status])}</strong></div>)}
       </div>
@@ -59,7 +59,7 @@ function SalesTrend({ rows }) {
           </div>
           <div aria-hidden="true" style={{ minWidth: Math.max(600, days.length * 18), display: 'flex', justifyContent: 'space-between', color: '#aac5c7', fontSize: 11, marginTop: 7 }}><span>{days[0].date}</span><span>{days[Math.floor((days.length - 1) / 2)].date}</span><span>{days[days.length - 1].date}</span></div>
         </div>
-        <details style={{ marginTop: 15, fontSize: 12 }}><summary style={{ cursor: 'pointer', fontWeight: 700 }}>Daily figures by status</summary><div style={{ display: 'grid', gap: 8, marginTop: 10 }}>{days.map((day) => <div key={day.date}><strong>{day.date}</strong>: {statuses.filter((status) => day.counts[status]).map((status) => `${status} ${peso(day.amounts[status] || 0)} (${day.counts[status]})`).join(' · ') || 'No transactions'}</div>)}</div></details>
+        <details style={{ marginTop: 15, fontSize: 12 }}><summary style={{ cursor: 'pointer', fontWeight: 700 }}>Daily figures by status</summary><div style={{ display: 'grid', gap: 8, marginTop: 10 }}>{(latestFirst ? [...days].reverse() : days).map((day) => <div key={day.date}><strong>{day.date}</strong>: {statuses.filter((status) => day.counts[status]).map((status) => `${status} ${peso(day.amounts[status] || 0)} (${day.counts[status]})`).join(' · ') || 'No transactions'}</div>)}</div></details>
       </>}
     </section>
   );

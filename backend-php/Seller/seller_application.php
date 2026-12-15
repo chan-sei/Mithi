@@ -1,8 +1,7 @@
 <?php
 declare(strict_types=1);
-
-require_once __DIR__ . '/../Backend/database.php';
-require_once __DIR__ . '/../Backend/Auth.php';
+require_once __DIR__ . '/../database.php';
+require_once __DIR__ . '/../Auth.php';
 
 final class SellerApplicationApiException extends RuntimeException
 {
@@ -17,22 +16,118 @@ final class SellerApplicationApiException extends RuntimeException
 
 final class SellerApplicationStatus
 {
+    public const DEFERRED = 'Deferred';
     public const PENDING = 'Pending';
     public const REVISION_REQUESTED = 'Revision Requested';
     public const APPROVED = 'Approved';
     public const REJECTED = 'Rejected';
+    public const BANNED = 'Banned';
+    public const TRIAL_EXPIRED = 'Trial Expired';
 }
 
 final class SellerApplicationRepository
 {
+    private const TRIAL_DAYS = 3;
+    private const TABLE = 'SELLER_APPLICATIONS';
+
     public function __construct(private PDO $database)
     {
     }
 
+    private function tableExists(string $table): bool
+    {
+        try {
+            $stmt = $this->database->prepare('SHOW TABLES LIKE :table_name');
+            $stmt->execute(['table_name' => $table]);
+            return $stmt->fetchColumn() !== false;
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    private function rawColumns(string $table = self::TABLE): array
+    {
+        if (!$this->tableExists($table)) {
+            return [];
+        }
+        try {
+            $stmt = $this->database->query("SHOW COLUMNS FROM `{$table}`");
+            if ($stmt === false) {
+                return [];
+            }
+            return array_map('strval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+        } catch (Throwable) {
+            return [];
+        }
+    }
+
+    private function availableColumns(string $table = self::TABLE): array
+    {
+        return array_map('strtolower', $this->rawColumns($table));
+    }
+
+    private function resolveColumn(string $table, array $candidates, string $fallback): string
+    {
+        $rawCols = $this->rawColumns($table);
+        foreach ($candidates as $candidate) {
+            foreach ($rawCols as $col) {
+                if (strtolower($col) === strtolower($candidate)) {
+                    return $col;
+                }
+            }
+        }
+        return $fallback;
+    }
+
+    public function resolveUserColumn(string $table = self::TABLE): string
+    {
+        return $this->resolveColumn($table, ['user_id', 'userid'], 'user_id');
+    }
+
+    public function extractUserId(array $row): int
+    {
+        foreach (['user_id', 'user_ID', 'userId', 'userid'] as $key) {
+            if (array_key_exists($key, $row) && $row[$key] !== null) {
+                return (int) $row[$key];
+            }
+        }
+        return 0;
+    }
+
+    public function extractApplicationId(array $row): int
+    {
+        foreach (['application_ID', 'application_id', 'id'] as $key) {
+            if (array_key_exists($key, $row) && $row[$key] !== null) {
+                return (int) $row[$key];
+            }
+        }
+        return 0;
+    }
+
+    public function extractStatus(array $row): string
+    {
+        foreach (['application_Status', 'application_status', 'status'] as $key) {
+            if (array_key_exists($key, $row) && $row[$key] !== null) {
+                return (string) $row[$key];
+            }
+        }
+        return '';
+    }
+
     public function findLatestForUser(int $userId): ?array
     {
+        $table = self::TABLE;
+        $cols = $this->availableColumns($table);
+        $userCol = $this->resolveUserColumn($table);
+        $idCol = $this->resolveColumn($table, ['application_id', 'id'], 'application_ID');
+        $dateCol = $this->resolveColumn($table, ['application_date', 'created_at'], 'application_Date');
+
+        $orderBy = in_array(strtolower($dateCol), $cols, true)
+            ? "`{$dateCol}` DESC, `{$idCol}` DESC"
+            : "`{$idCol}` DESC";
+
         $query = $this->database->prepare(
-            'SELECT * FROM SELLER_APPLICATIONS WHERE user_ID = :user_id ORDER BY application_Date DESC, application_ID DESC LIMIT 1'
+            "SELECT * FROM `{$table}` WHERE `{$userCol}` = :user_id ORDER BY {$orderBy} LIMIT 1"
         );
         $query->execute(['user_id' => $userId]);
         $application = $query->fetch();
@@ -42,8 +137,10 @@ final class SellerApplicationRepository
 
     public function findById(int $applicationId, bool $lock = false): ?array
     {
+        $table = self::TABLE;
+        $idCol = $this->resolveColumn($table, ['application_id', 'id'], 'application_ID');
         $query = $this->database->prepare(
-            'SELECT * FROM SELLER_APPLICATIONS WHERE application_ID = :application_id' . ($lock ? ' FOR UPDATE' : '')
+            "SELECT * FROM `{$table}` WHERE `{$idCol}` = :application_id" . ($lock ? ' FOR UPDATE' : '')
         );
         $query->execute(['application_id' => $applicationId]);
         $application = $query->fetch();
@@ -51,26 +148,344 @@ final class SellerApplicationRepository
         return $application === false ? null : $application;
     }
 
-    public function create(int $userId, array $info): int
-    {
-        $query = $this->database->prepare("
-            INSERT INTO SELLER_APPLICATIONS
-                (user_ID, store_Name, tax_ID, business_Address, application_Status)
-            VALUES
-                (:user_id, :store_name, :tax_id, :business_address, 'Pending')
-        ");
-        $query->execute([
-            'user_id' => $userId,
-            'store_name' => $info['store_name'],
-            'tax_id' => $info['tax_id'],
-            'business_address' => $info['address'],
-        ]);
+    public function upsertForUser(
+        int $userId,
+        array $info,
+        string $status,
+        string $submissionMode,
+        ?int $existingId = null,
+        bool $startTrial = true
+    ): int {
+        $table = self::TABLE;
+        $existingCols = $this->availableColumns($table);
+        $userCol = $this->resolveUserColumn($table);
+        $idCol = $this->resolveColumn($table, ['application_id', 'id'], 'application_ID');
+        $dateCol = $this->resolveColumn($table, ['application_date', 'created_at'], 'application_Date');
+        $reviewedCol = $this->resolveColumn($table, ['application_reviewedat', 'reviewed_at'], 'application_ReviewedAt');
+        $statusCol = $this->resolveColumn($table, ['application_status', 'status'], 'application_Status');
+        $storeCol = $this->resolveColumn($table, ['store_name', 'storename'], 'store_Name');
+        $taxCol = $this->resolveColumn($table, ['tax_id', 'taxid'], 'tax_ID');
+        $addressCol = $this->resolveColumn($table, ['store_address', 'address'], 'store_Address');
+
+        $candidateData = [
+            $storeCol => $info['store_name'],
+            $taxCol => $info['tax_id'],
+            'seller_type' => $info['seller_type'],
+            'doc_type' => $info['doc_type'],
+            'id_type' => $info['id_type'],
+            'doc_verified_status' => $status === SellerApplicationStatus::APPROVED ? 'Verified' : 'Pending Verification',
+            'registered_name' => $info['registered_name'],
+            $addressCol => $info['address'],
+            'region' => $info['region'],
+            'province' => $info['province'],
+            'municipality' => $info['municipality'],
+            'barangay' => $info['barangay'],
+            'zip_code' => $info['zip_code'],
+            'latitude' => $info['latitude'],
+            'longitude' => $info['longitude'],
+            'business_email' => $info['business_email'],
+            'business_phone' => $info['business_phone'],
+            'vat_status' => $info['vat_status'],
+            'sworn_declaration' => $info['sworn_declaration'],
+            'submission_mode' => $submissionMode,
+            $statusCol => $status,
+        ];
+
+        $filteredData = [];
+        foreach ($candidateData as $col => $val) {
+            if ($existingCols === [] || in_array(strtolower($col), $existingCols, true)) {
+                $filteredData[$col] = $val;
+            }
+        }
+
+        if ($existingId !== null) {
+            $setClauses = [];
+            $params = [
+                'application_id' => $existingId,
+                'user_id' => $userId,
+            ];
+            foreach ($filteredData as $col => $val) {
+                $paramKey = strtolower($col);
+                $setClauses[] = "`{$col}` = :{$paramKey}";
+                $params[$paramKey] = $val;
+            }
+            if (in_array(strtolower($dateCol), $existingCols, true)) {
+                $setClauses[] = "`{$dateCol}` = NOW()";
+            }
+            if (in_array(strtolower($reviewedCol), $existingCols, true)) {
+                $setClauses[] = "`{$reviewedCol}` = NULL";
+            }
+            if ($startTrial) {
+                if (in_array('trial_started_at', $existingCols, true)) {
+                    $setClauses[] = '`trial_started_at` = NOW()';
+                }
+                if (in_array('trial_expires_at', $existingCols, true)) {
+                    $setClauses[] = '`trial_expires_at` = DATE_ADD(NOW(), INTERVAL ' . self::TRIAL_DAYS . ' DAY)';
+                }
+            }
+
+            $sql = "UPDATE `{$table}` SET " . implode(', ', $setClauses)
+                . " WHERE `{$idCol}` = :application_id AND `{$userCol}` = :user_id";
+            $query = $this->database->prepare($sql);
+            $query->execute($params);
+
+            return $existingId;
+        }
+
+        $columns = ["`{$userCol}`"];
+        $placeholders = [':user_id'];
+        $params = ['user_id' => $userId];
+
+        foreach ($filteredData as $col => $val) {
+            $paramKey = strtolower($col);
+            $columns[] = "`{$col}`";
+            $placeholders[] = ":{$paramKey}";
+            $params[$paramKey] = $val;
+        }
+
+        if ($startTrial) {
+            if (in_array('trial_started_at', $existingCols, true)) {
+                $columns[] = '`trial_started_at`';
+                $placeholders[] = 'NOW()';
+            }
+            if (in_array('trial_expires_at', $existingCols, true)) {
+                $columns[] = '`trial_expires_at`';
+                $placeholders[] = 'DATE_ADD(NOW(), INTERVAL ' . self::TRIAL_DAYS . ' DAY)';
+            }
+        }
+
+        $sql = "INSERT INTO `{$table}` (" . implode(', ', $columns)
+            . ') VALUES (' . implode(', ', $placeholders) . ')';
+        $query = $this->database->prepare($sql);
+        $query->execute($params);
 
         return (int) $this->database->lastInsertId();
     }
 
+    public function replaceBranches(int $applicationId, int $userId, array $branches): void
+    {
+        if (!$this->tableExists('SELLER_BRANCHES')) {
+            return;
+        }
+        $del = $this->database->prepare(
+            'DELETE FROM `SELLER_BRANCHES` WHERE `application_ID` = :app_id AND `user_id` = :user_id'
+        );
+        $del->execute(['app_id' => $applicationId, 'user_id' => $userId]);
+
+        if ($branches === []) {
+            return;
+        }
+
+        $ins = $this->database->prepare(
+            'INSERT INTO `SELLER_BRANCHES`
+             (`application_ID`, `user_id`, `branch_name`, `region`, `province`, `municipality`, `barangay`, `street_address`, `zip_code`, `latitude`, `longitude`)
+             VALUES (:app_id, :user_id, :branch_name, :region, :province, :municipality, :barangay, :street_address, :zip_code, :latitude, :longitude)'
+        );
+
+        foreach ($branches as $index => $branch) {
+            if (!is_array($branch)) {
+                continue;
+            }
+            $name = trim((string) ($branch['branch_name'] ?? $branch['name'] ?? ''));
+            $street = trim((string) ($branch['street_address'] ?? $branch['address'] ?? ''));
+            if ($name === '' && $street === '') {
+                continue;
+            }
+            $lat = isset($branch['latitude']) && is_numeric($branch['latitude']) ? (float) $branch['latitude'] : null;
+            $lng = isset($branch['longitude']) && is_numeric($branch['longitude']) ? (float) $branch['longitude'] : null;
+
+            $ins->execute([
+                'app_id'         => $applicationId,
+                'user_id'        => $userId,
+                'branch_name'    => $name !== '' ? substr($name, 0, 120) : ('Branch #' . ($index + 1)),
+                'region'         => isset($branch['region']) ? substr(trim((string) $branch['region']), 0, 120) : null,
+                'province'       => isset($branch['province']) ? substr(trim((string) $branch['province']), 0, 120) : null,
+                'municipality'   => isset($branch['municipality']) ? substr(trim((string) $branch['municipality']), 0, 120) : null,
+                'barangay'       => isset($branch['barangay']) ? substr(trim((string) $branch['barangay']), 0, 120) : null,
+                'street_address' => substr($street !== '' ? $street : 'Branch Address', 0, 255),
+                'zip_code'       => isset($branch['zip_code']) ? substr(trim((string) $branch['zip_code']), 0, 20) : null,
+                'latitude'       => $lat,
+                'longitude'      => $lng,
+            ]);
+        }
+    }
+
+    public function branchesForApplication(int $applicationId): array
+    {
+        if (!$this->tableExists('SELLER_BRANCHES')) {
+            return [];
+        }
+        $stmt = $this->database->prepare(
+            'SELECT * FROM `SELLER_BRANCHES` WHERE `application_ID` = :app_id ORDER BY `branch_id` ASC'
+        );
+        $stmt->execute(['app_id' => $applicationId]);
+        return $stmt->fetchAll();
+    }
+
+    public function computeTrialState(array $application): array
+    {
+        $status = $this->extractStatus($application);
+        if ($status === SellerApplicationStatus::APPROVED || $status === SellerApplicationStatus::BANNED) {
+            return [
+                'isTrialActive' => false,
+                'isTrialExpired' => false,
+                'trialEndsAt' => null,
+                'trialDaysRemaining' => 0,
+            ];
+        }
+
+        $startedAtRaw = $application['trial_started_at']
+            ?? ($application['application_Date'] ?? ($application['application_date'] ?? ($application['created_at'] ?? null)));
+        $expiresAtRaw = $application['trial_expires_at'] ?? null;
+
+        $expiresTs = null;
+        if (is_string($expiresAtRaw) && trim($expiresAtRaw) !== '') {
+            $parsed = strtotime($expiresAtRaw . (str_contains($expiresAtRaw, 'UTC') || str_contains($expiresAtRaw, '+') ? '' : ' UTC'));
+            if ($parsed !== false) {
+                $expiresTs = $parsed;
+            }
+        } elseif (is_string($startedAtRaw) && trim($startedAtRaw) !== '') {
+            $parsed = strtotime($startedAtRaw . (str_contains($startedAtRaw, 'UTC') || str_contains($startedAtRaw, '+') ? '' : ' UTC'));
+            if ($parsed !== false) {
+                $expiresTs = $parsed + (self::TRIAL_DAYS * 86400);
+            }
+        }
+
+        if ($expiresTs === null) {
+            return [
+                'isTrialActive' => false,
+                'isTrialExpired' => false,
+                'trialEndsAt' => null,
+                'trialDaysRemaining' => 0,
+            ];
+        }
+
+        $now = time();
+        $isTrialEligibleStatus = in_array($status, [
+            SellerApplicationStatus::PENDING,
+            SellerApplicationStatus::DEFERRED,
+            SellerApplicationStatus::REVISION_REQUESTED,
+        ], true);
+
+        if (!$isTrialEligibleStatus && $status !== SellerApplicationStatus::TRIAL_EXPIRED) {
+            return [
+                'isTrialActive' => false,
+                'isTrialExpired' => false,
+                'trialEndsAt' => gmdate('c', $expiresTs),
+                'trialDaysRemaining' => 0,
+            ];
+        }
+
+        $remainingSeconds = max(0, $expiresTs - $now);
+        $expired = $now >= $expiresTs;
+
+        return [
+            'isTrialActive' => !$expired,
+            'isTrialExpired' => $expired,
+            'trialEndsAt' => gmdate('c', $expiresTs),
+            'trialDaysRemaining' => $expired ? 0 : (int) ceil($remainingSeconds / 86400),
+        ];
+    }
+
+    public function expireTrialAndRevertUser(int $userId, int $applicationId, string $newStatus = SellerApplicationStatus::TRIAL_EXPIRED): void
+    {
+        $table = self::TABLE;
+        $cols = $this->availableColumns($table);
+        $userCol = $this->resolveUserColumn($table);
+        $idCol = $this->resolveColumn($table, ['application_id', 'id'], 'application_ID');
+        $statusCol = $this->resolveColumn($table, ['application_status', 'status'], 'application_Status');
+
+        if (in_array(strtolower($statusCol), $cols, true)) {
+            $stmt = $this->database->prepare(
+                "UPDATE `{$table}` SET `{$statusCol}` = :status WHERE `{$idCol}` = :app_id AND `{$userCol}` = :user_id"
+            );
+            $stmt->execute([
+                'status' => $newStatus,
+                'app_id' => $applicationId,
+                'user_id' => $userId,
+            ]);
+        }
+
+        if ($this->tableExists('users')) {
+            $this->database->prepare(
+                "UPDATE `users` SET `role` = 'customer' WHERE `id` = :user_id"
+            )->execute(['user_id' => $userId]);
+        }
+
+        $this->hideSellerProducts($userId);
+    }
+
+    public function banSeller(int $userId, ?int $applicationId, string $reason): void
+    {
+        $userCols = $this->availableColumns('users');
+        if ($this->tableExists('users')) {
+            $sets = ["`role` = 'customer'"];
+            $params = ['user_id' => $userId];
+            if (in_array('is_blocked', $userCols, true)) {
+                $sets[] = '`is_blocked` = 1';
+            }
+            if (in_array('blocked_reason', $userCols, true)) {
+                $sets[] = '`blocked_reason` = :reason';
+                $params['reason'] = $reason;
+            }
+            if (in_array('blocked_at', $userCols, true)) {
+                $sets[] = '`blocked_at` = NOW()';
+            }
+            $this->database->prepare(
+                'UPDATE `users` SET ' . implode(', ', $sets) . ' WHERE `id` = :user_id'
+            )->execute($params);
+        }
+
+        if ($applicationId !== null && $applicationId > 0) {
+            $this->expireTrialAndRevertUser($userId, $applicationId, SellerApplicationStatus::BANNED);
+        } else {
+            $this->hideSellerProducts($userId);
+        }
+    }
+
+    public function hideSellerProducts(int $userId): void
+    {
+        if ($this->tableExists('stores') && $this->tableExists('products')) {
+            $storeStmt = $this->database->prepare('SELECT id FROM `stores` WHERE `owner_id` = :owner_id');
+            $storeStmt->execute(['owner_id' => $userId]);
+            $storeIds = $storeStmt->fetchAll(PDO::FETCH_COLUMN);
+
+            if ($storeIds !== []) {
+                $placeholders = implode(',', array_fill(0, count($storeIds), '?'));
+                $prodCols = $this->availableColumns('products');
+                if (in_array('status', $prodCols, true)) {
+                    $updateProd = $this->database->prepare(
+                        "UPDATE `products` SET `status` = 'inactive' WHERE `store_id` IN ({$placeholders})"
+                    );
+                    $updateProd->execute($storeIds);
+                }
+                $storeCols = $this->availableColumns('stores');
+                if (in_array('status', $storeCols, true)) {
+                    $updateStore = $this->database->prepare(
+                        "UPDATE `stores` SET `status` = 'suspended' WHERE `owner_id` = ?"
+                    );
+                    $updateStore->execute([$userId]);
+                }
+            }
+        }
+    }
+
+    public function deleteDocumentsForApplication(int $applicationId): void
+    {
+        if (!$this->tableExists('SELLER_APPLICATION_DOCUMENTS')) {
+            return;
+        }
+        $query = $this->database->prepare(
+            'DELETE FROM SELLER_APPLICATION_DOCUMENTS WHERE application_ID = :application_id'
+        );
+        $query->execute(['application_id' => $applicationId]);
+    }
+
     public function saveDocument(int $applicationId, string $type, string $path): void
     {
+        if (!$this->tableExists('SELLER_APPLICATION_DOCUMENTS')) {
+            return;
+        }
         $query = $this->database->prepare(
             'INSERT INTO SELLER_APPLICATION_DOCUMENTS (application_ID, document_Type, file_Path) VALUES (:application_id, :document_type, :file_path)'
         );
@@ -83,6 +498,9 @@ final class SellerApplicationRepository
 
     public function documentsForApplication(int $applicationId): array
     {
+        if (!$this->tableExists('SELLER_APPLICATION_DOCUMENTS')) {
+            return [];
+        }
         $query = $this->database->prepare(
             'SELECT document_ID, document_Type FROM SELLER_APPLICATION_DOCUMENTS WHERE application_ID = :application_id ORDER BY document_ID'
         );
@@ -93,6 +511,9 @@ final class SellerApplicationRepository
 
     public function findDocument(int $applicationId, string $type): ?array
     {
+        if (!$this->tableExists('SELLER_APPLICATION_DOCUMENTS')) {
+            return null;
+        }
         $query = $this->database->prepare(
             'SELECT file_Path FROM SELLER_APPLICATION_DOCUMENTS WHERE application_ID = :application_id AND document_Type = :document_type LIMIT 1'
         );
@@ -107,14 +528,23 @@ final class SellerApplicationRepository
 
     public function all(?string $status): array
     {
+        $table = self::TABLE;
+        $cols = $this->availableColumns($table);
+        $idCol = $this->resolveColumn($table, ['application_id', 'id'], 'application_ID');
+        $dateCol = $this->resolveColumn($table, ['application_date', 'created_at'], 'application_Date');
+        $statusCol = $this->resolveColumn($table, ['application_status', 'status'], 'application_Status');
+        $orderBy = in_array(strtolower($dateCol), $cols, true)
+            ? "`{$dateCol}` DESC, `{$idCol}` DESC"
+            : "`{$idCol}` DESC";
+
         if ($status === null) {
             return $this->database->query(
-                'SELECT * FROM SELLER_APPLICATIONS ORDER BY application_Date DESC, application_ID DESC'
+                "SELECT * FROM `{$table}` ORDER BY {$orderBy}"
             )->fetchAll();
         }
 
         $query = $this->database->prepare(
-            'SELECT * FROM SELLER_APPLICATIONS WHERE application_Status = :status ORDER BY application_Date DESC, application_ID DESC'
+            "SELECT * FROM `{$table}` WHERE `{$statusCol}` = :status ORDER BY {$orderBy}"
         );
         $query->execute(['status' => $status]);
 
@@ -123,18 +553,45 @@ final class SellerApplicationRepository
 
     public function updateDecision(int $applicationId, int $adminId, string $status): void
     {
-        $query = $this->database->prepare(
-            'UPDATE SELLER_APPLICATIONS SET application_Status = :status, admin_ID = :admin_id, application_ReviewedAt = NOW() WHERE application_ID = :application_id'
-        );
-        $query->execute([
+        $table = self::TABLE;
+        $cols = $this->availableColumns($table);
+        $idCol = $this->resolveColumn($table, ['application_id', 'id'], 'application_ID');
+        $statusCol = $this->resolveColumn($table, ['application_status', 'status'], 'application_Status');
+        $reviewedCol = $this->resolveColumn($table, ['application_reviewedat', 'reviewed_at'], 'application_ReviewedAt');
+
+        $sets = ["`{$statusCol}` = :status"];
+        $params = [
             'status' => $status,
-            'admin_id' => $adminId,
             'application_id' => $applicationId,
-        ]);
+        ];
+
+        if (in_array('admin_id', $cols, true)) {
+            $sets[] = '`admin_ID` = :admin_id';
+            $params['admin_id'] = $adminId;
+        }
+        if (in_array('doc_verified_status', $cols, true)) {
+            $sets[] = '`doc_verified_status` = :doc_verified_status';
+            $params['doc_verified_status'] = match ($status) {
+                SellerApplicationStatus::APPROVED => 'Verified',
+                SellerApplicationStatus::REJECTED, SellerApplicationStatus::BANNED => 'Rejected',
+                default => 'Pending Verification',
+            };
+        }
+        if (in_array(strtolower($reviewedCol), $cols, true)) {
+            $sets[] = "`{$reviewedCol}` = NOW()";
+        }
+
+        $query = $this->database->prepare(
+            "UPDATE `{$table}` SET " . implode(', ', $sets) . " WHERE `{$idCol}` = :application_id"
+        );
+        $query->execute($params);
     }
 
     public function logAudit(int $applicationId, int $adminId, string $action, ?string $reason): void
     {
+        if (!$this->tableExists('SELLER_APPLICATION_AUDIT_LOGS')) {
+            return;
+        }
         $query = $this->database->prepare(
             'INSERT INTO SELLER_APPLICATION_AUDIT_LOGS (application_ID, admin_ID, action, reason) VALUES (:application_id, :admin_id, :action, :reason)'
         );
@@ -153,16 +610,33 @@ final class SellerApplicationUserRepository
     {
     }
 
-    private function tableColumns(string $table): array
+    private function hasColumn(string $column): bool
     {
-        $statement = $this->database->query("SHOW COLUMNS FROM `{$table}`");
-        return $statement === false ? [] : $statement->fetchAll(PDO::FETCH_COLUMN);
+        try {
+            $stmt = $this->database->prepare("SHOW COLUMNS FROM `users` LIKE :col");
+            $stmt->execute(['col' => $column]);
+            return $stmt->fetchColumn() !== false;
+        } catch (Throwable) {
+            return false;
+        }
     }
 
     public function findActiveUser(int $userId): ?array
     {
+        $extraSelect = [];
+        if ($this->hasColumn('is_blocked')) {
+            $extraSelect[] = 'is_blocked';
+        }
+        if ($this->hasColumn('blocked_reason')) {
+            $extraSelect[] = 'blocked_reason';
+        }
+        $extraSql = $extraSelect === [] ? '' : ', ' . implode(', ', $extraSelect);
+
         $query = $this->database->prepare(
-            "SELECT user_ID, user_Email, user_Role FROM USERS WHERE user_ID = :user_id AND LOWER(TRIM(user_Status)) = 'active' LIMIT 1"
+            "SELECT id AS user_ID, id, email AS user_Email, email, role AS user_Role, role, status, first_name, last_name, phone, name{$extraSql}
+             FROM `users`
+             WHERE `id` = :user_id
+             LIMIT 1"
         );
         $query->execute(['user_id' => $userId]);
         $user = $query->fetch();
@@ -172,95 +646,49 @@ final class SellerApplicationUserRepository
 
     public function findCustomer(int $userId): ?array
     {
-        $customerCols = $this->tableColumns('CUSTOMERS');
-        $hasFirstLast = in_array('first_name', $customerCols, true) && in_array('last_name', $customerCols, true);
-
-        if ($hasFirstLast) {
-            $query = $this->database->prepare(
-                'SELECT customer_ID, customer_Phone, first_name, last_name FROM CUSTOMERS WHERE user_ID = :user_id LIMIT 1'
-            );
-            $query->execute(['user_id' => $userId]);
-            $customer = $query->fetch();
-            if ($customer === false) {
-                return null;
-            }
-            $customer['first_name'] = (string) ($customer['first_name'] ?? '');
-            $customer['last_name'] = (string) ($customer['last_name'] ?? '');
-            $customer['full_name'] = AuthService::formatFullName($customer['first_name'], $customer['last_name']);
-            return $customer;
-        }
-
-        $query = $this->database->prepare(
-            'SELECT customer_ID, customer_Phone, customer_FN, customer_LN FROM CUSTOMERS WHERE user_ID = :user_id LIMIT 1'
-        );
-        $query->execute(['user_id' => $userId]);
-        $customer = $query->fetch();
-        if ($customer === false) {
+        $user = $this->findActiveUser($userId);
+        if ($user === null) {
             return null;
         }
 
-        $firstName = (string) ($customer['customer_FN'] ?? '');
-        $lastName = (string) ($customer['customer_LN'] ?? '');
-        $customer['first_name'] = $firstName;
-        $customer['last_name'] = $lastName;
-        $customer['full_name'] = AuthService::formatFullName($firstName, $lastName);
+        $firstName = (string) ($user['first_name'] ?? '');
+        $lastName = (string) ($user['last_name'] ?? '');
+        if ($firstName === '' && $lastName === '' && !empty($user['name'])) {
+            $parts = preg_split('/\s+/', trim((string) $user['name']), 2) ?: [];
+            $firstName = $parts[0] ?? '';
+            $lastName = $parts[1] ?? '';
+        }
 
-        return $customer;
+        return [
+            'customer_ID' => $userId,
+            'customer_Phone' => (string) ($user['phone'] ?? ''),
+            'first_name' => $firstName,
+            'last_name' => $lastName,
+            'full_name' => AuthService::formatFullName($firstName, $lastName),
+        ];
     }
 
     public function findAdminId(int $userId): ?int
     {
-        $query = $this->database->prepare(
-            'SELECT admin_ID FROM ADMINS WHERE user_ID = :user_id LIMIT 1'
-        );
-        $query->execute(['user_id' => $userId]);
-        $adminId = $query->fetchColumn();
-
-        return $adminId === false ? null : (int) $adminId;
+        $user = $this->findActiveUser($userId);
+        if ($user !== null && strtolower((string) ($user['role'] ?? '')) === 'admin') {
+            return $userId;
+        }
+        return null;
     }
 
     public function promoteToSeller(int $userId, array $customer, array $user, string $storeName): void
     {
         $update = $this->database->prepare(
-            "UPDATE USERS SET user_Role = 'Seller' WHERE user_ID = :user_id"
+            "UPDATE `users` SET `role` = 'seller' WHERE `id` = :user_id"
         );
         $update->execute(['user_id' => $userId]);
-
-        $firstName = (string) ($customer['first_name'] ?? $customer['customer_FN'] ?? '');
-        $lastName = (string) ($customer['last_name'] ?? $customer['customer_LN'] ?? '');
-        $sellerCols = $this->tableColumns('SELLERS');
-        $usesSplitCols = in_array('first_name', $sellerCols, true) && in_array('last_name', $sellerCols, true);
-
-        if ($usesSplitCols) {
-            $insert = $this->database->prepare("
-                INSERT INTO SELLERS
-                    (user_ID, sellerPhone, sellerEmail, first_name, last_name, sellerStoreName)
-                VALUES
-                    (:user_id, :phone, :email, :first_name, :last_name, :store_name)
-            ");
-        } else {
-            $insert = $this->database->prepare("
-                INSERT INTO SELLERS
-                    (user_ID, sellerPhone, sellerEmail, sellerFN, sellerLN, sellerStoreName)
-                VALUES
-                    (:user_id, :phone, :email, :first_name, :last_name, :store_name)
-            ");
-        }
-
-        $insert->execute([
-            'user_id' => $userId,
-            'phone' => $customer['customer_Phone'] ?? '',
-            'email' => $user['user_Email'],
-            'first_name' => $firstName,
-            'last_name' => $lastName,
-            'store_name' => $storeName,
-        ]);
     }
 }
 
 final class SellerApplicationDocumentStorage
 {
-    private const MAX_FILE_SIZE = 5242880;
+    private const MAX_FILE_SIZE = 20971520;
     private const ALLOWED_MIME_TYPES = [
         'image/jpeg' => 'jpg',
         'image/png' => 'png',
@@ -282,7 +710,7 @@ final class SellerApplicationDocumentStorage
             throw new SellerApplicationApiException(422, "The {$type} upload failed.");
         }
         if (!isset($file['tmp_name'], $file['size']) || (int) $file['size'] > self::MAX_FILE_SIZE) {
-            throw new SellerApplicationApiException(422, "The {$type} file must not exceed 5 MB.");
+            throw new SellerApplicationApiException(422, "The {$type} file must not exceed 20 MB.");
         }
         if (!is_uploaded_file($file['tmp_name'])) {
             throw new SellerApplicationApiException(422, "The {$type} upload is invalid.");
@@ -316,6 +744,20 @@ final class SellerApplicationService
     ) {
     }
 
+    private function assertNotBanned(array $user): void
+    {
+        $isBlocked = (int) ($user['is_blocked'] ?? 0) === 1;
+        $statusLower = strtolower(trim((string) ($user['status'] ?? 'active')));
+        if ($isBlocked || in_array($statusLower, ['banned', 'blocked', 'suspended'], true)) {
+            $reason = trim((string) ($user['blocked_reason'] ?? ''));
+            $msg = 'Your seller account is blocked/banned due to policy violations (unresponsive or non-cooperative conduct).';
+            if ($reason !== '') {
+                $msg .= ' Reason: ' . $reason;
+            }
+            throw new SellerApplicationApiException(403, $msg);
+        }
+    }
+
     public function currentUser(): array
     {
         $userId = filter_var($_SESSION['user_id'] ?? null, FILTER_VALIDATE_INT);
@@ -328,44 +770,145 @@ final class SellerApplicationService
             throw new SellerApplicationApiException(401, 'Your account is unavailable. Please log in again.');
         }
 
+        $this->assertNotBanned($user);
         $user['user_Role'] = strtolower(trim((string) $user['user_Role']));
+
+        $latestApp = $this->applications->findLatestForUser($userId);
+        if ($latestApp !== null && !in_array($user['user_Role'], ['admin', 'seller'], true)) {
+            $status = $this->applications->extractStatus($latestApp);
+            if (!in_array($status, [SellerApplicationStatus::APPROVED, SellerApplicationStatus::BANNED], true)) {
+                $trial = $this->applications->computeTrialState($latestApp);
+                if ($trial['isTrialExpired'] && $status !== SellerApplicationStatus::TRIAL_EXPIRED) {
+                    $this->applications->expireTrialAndRevertUser($userId, $this->applications->extractApplicationId($latestApp));
+                    $user['user_Role'] = 'customer';
+                    $_SESSION['user_role'] = 'customer';
+                    $this->notify(
+                        $userId,
+                        '3-day seller trial ended',
+                        'Your 3-day seller trial ended before admin approval. Your account returned to customer and your products were hidden.'
+                    );
+                } elseif ($trial['isTrialExpired']) {
+                    $user['user_Role'] = 'customer';
+                    $_SESSION['user_role'] = 'customer';
+                }
+            }
+        }
+
         return $user;
+    }
+
+    public function myStatus(array $user): array
+    {
+        $application = $this->applications->findLatestForUser((int) $user['user_ID']);
+        $appStatus = $application !== null ? $this->applications->extractStatus($application) : '';
+        $isApproved = $user['user_Role'] === 'seller' || $appStatus === SellerApplicationStatus::APPROVED;
+
+        $trial = $application !== null
+            ? $this->applications->computeTrialState($application)
+            : [
+                'isTrialActive' => false,
+                'isTrialExpired' => false,
+                'trialEndsAt' => null,
+                'trialDaysRemaining' => 0,
+            ];
+
+        $hasSellerAccess = $isApproved || $trial['isTrialActive'];
+
+        return [
+            'status' => 200,
+            'isApproved' => $isApproved,
+            'hasSellerAccess' => $hasSellerAccess,
+            'isTrialActive' => $trial['isTrialActive'],
+            'isTrialExpired' => $trial['isTrialExpired'],
+            'trialEndsAt' => $trial['trialEndsAt'],
+            'trialDaysRemaining' => $trial['trialDaysRemaining'],
+            'userRole' => $user['user_Role'],
+            'data' => $application === null ? null : [
+                'applicationId' => $this->applications->extractApplicationId($application),
+                'storeName' => $application['store_Name'] ?? $application['store_name'] ?? null,
+                'applicationStatus' => $appStatus,
+                'docVerifiedStatus' => $application['doc_verified_status'] ?? 'Pending Verification',
+                'submissionMode' => $application['submission_mode'] ?? null,
+                'submittedAt' => $application['application_Date'] ?? $application['application_date'] ?? $application['created_at'] ?? null,
+                'reviewedAt' => $application['application_ReviewedAt'] ?? $application['reviewed_at'] ?? null,
+                'trialEndsAt' => $trial['trialEndsAt'],
+                'trialDaysRemaining' => $trial['trialDaysRemaining'],
+                'branches' => $this->applications->branchesForApplication($this->applications->extractApplicationId($application)),
+            ],
+        ];
     }
 
     public function submit(array $user, array $info, array $files): array
     {
-        if ($user['user_Role'] !== 'customer') {
-            throw new SellerApplicationApiException(403, 'Only customer accounts may apply to become a seller.');
+        $this->assertNotBanned($user);
+        $userId = (int) $user['user_ID'];
+        $role = strtolower(trim((string) ($user['user_Role'] ?? '')));
+        if (!in_array($role, ['customer', 'seller'], true)) {
+            throw new SellerApplicationApiException(403, 'Only customer or seller accounts may submit a seller application.');
         }
 
-        $existing = $this->applications->findLatestForUser((int) $user['user_ID']);
+        $existing = $this->applications->findLatestForUser($userId);
+        $existingId = null;
         if ($existing !== null) {
-            if ($existing['application_Status'] === SellerApplicationStatus::PENDING) {
-                throw new SellerApplicationApiException(409, 'Your application is already under review.');
+            if ($this->applications->extractStatus($existing) === SellerApplicationStatus::BANNED) {
+                throw new SellerApplicationApiException(403, 'Banned seller accounts cannot submit a new application.');
             }
-            if ($existing['application_Status'] === SellerApplicationStatus::APPROVED) {
+            if ($this->applications->extractStatus($existing) === SellerApplicationStatus::APPROVED && $role !== 'seller') {
                 throw new SellerApplicationApiException(409, 'Your account is already an active seller.');
             }
-        }
-
-        $validated = $this->validateInfo($info);
-        foreach (['government_id', 'business_permit'] as $requiredFile) {
-            if (!isset($files[$requiredFile]) || !is_array($files[$requiredFile])) {
-                throw new SellerApplicationApiException(422, "The {$requiredFile} document is required.");
+            $id = $this->applications->extractApplicationId($existing);
+            if ($id > 0) {
+                $existingId = $id;
             }
         }
+
+        $mode = strtolower(trim((string) ($info['submission_mode'] ?? 'submit_now')));
+        $isDeferred = in_array($mode, ['submit_later', 'later', 'deferred'], true);
+        $validated = $this->validateInfo($info, $isDeferred, $userId);
+        $branches = $this->parseBranches($info['branches'] ?? null);
 
         $storedPaths = [];
+        if (!$isDeferred) {
+            foreach (['government_id', 'business_permit'] as $requiredFile) {
+                if (!isset($files[$requiredFile]) || !is_array($files[$requiredFile])) {
+                    throw new SellerApplicationApiException(422, "The {$requiredFile} document is required.");
+                }
+            }
+        }
+
         $this->database->beginTransaction();
         try {
-            foreach (['government_id', 'business_permit'] as $type) {
-                $storedPaths[$type] = $this->documents->store($files[$type], $type);
+            if (!$isDeferred) {
+                foreach (['government_id', 'business_permit'] as $type) {
+                    $storedPaths[$type] = $this->documents->store($files[$type], $type);
+                }
             }
-            $applicationId = $this->applications->create((int) $user['user_ID'], $validated);
+
+            $status = $isDeferred ? SellerApplicationStatus::DEFERRED : SellerApplicationStatus::PENDING;
+            $applicationId = $this->applications->upsertForUser(
+                $userId,
+                $validated,
+                $status,
+                $isDeferred ? 'submit_later' : 'submit_now',
+                $existingId,
+                true
+            );
+
+            $this->applications->replaceBranches($applicationId, $userId, $branches);
+
+            if (!$isDeferred && $existingId !== null) {
+                $this->applications->deleteDocumentsForApplication($applicationId);
+            }
             foreach ($storedPaths as $type => $path) {
                 $this->applications->saveDocument($applicationId, $type, $path);
             }
-            $this->notify((int) $user['user_ID'], 'Application received', 'Your seller application has been received.');
+
+            $this->notify(
+                $userId,
+                $isDeferred ? '3-day seller trial started (Submit Later)' : '3-day seller trial started',
+                'Your seller application is active with a 3-day seller trial while documentation is verified by admin.'
+            );
+
             $this->database->commit();
         } catch (Throwable $error) {
             if ($this->database->inTransaction()) {
@@ -379,10 +922,24 @@ final class SellerApplicationService
             throw $error;
         }
 
+        $savedApp = $this->applications->findById($applicationId);
+        $trial = $savedApp !== null
+            ? $this->applications->computeTrialState($savedApp)
+            : ['trialEndsAt' => null, 'trialDaysRemaining' => 0];
+
         return [
-            'status' => 201,
-            'message' => 'Seller application submitted successfully.',
+            'status' => $existingId === null ? 201 : 200,
+            'isApproved' => $role === 'seller',
+            'hasSellerAccess' => true,
+            'isTrialActive' => true,
+            'trialEndsAt' => $trial['trialEndsAt'],
+            'trialDaysRemaining' => $trial['trialDaysRemaining'],
+            'message' => $isDeferred
+                ? 'Saved as deferred with a 3-day seller trial while awaiting admin approval.'
+                : 'Application submitted! You have a 3-day seller trial while awaiting admin approval.',
+            'applicationStatus' => $isDeferred ? SellerApplicationStatus::DEFERRED : SellerApplicationStatus::PENDING,
             'applicationId' => $applicationId,
+            'branchesCount' => count($branches),
         ];
     }
 
@@ -396,20 +953,33 @@ final class SellerApplicationService
         if ($application === null) {
             throw new SellerApplicationApiException(404, 'Application not found.');
         }
-        if ((int) $application['user_ID'] !== (int) $user['user_ID'] && $user['user_Role'] !== 'admin') {
+        $applicantUserId = $this->applications->extractUserId($application);
+        if ($applicantUserId !== (int) $user['user_ID'] && $user['user_Role'] !== 'admin') {
             throw new SellerApplicationApiException(403, 'You are not allowed to view this application.');
         }
 
+        $trial = $this->applications->computeTrialState($application);
+        $appStatus = $this->applications->extractStatus($application);
+
         return [
             'status' => 200,
+            'isApproved' => $appStatus === SellerApplicationStatus::APPROVED,
+            'isTrialActive' => $trial['isTrialActive'],
+            'isTrialExpired' => $trial['isTrialExpired'],
+            'trialEndsAt' => $trial['trialEndsAt'],
+            'trialDaysRemaining' => $trial['trialDaysRemaining'],
             'data' => [
-                'applicationId' => (int) $application['application_ID'],
-                'storeName' => $application['store_Name'],
-                'taxId' => $application['tax_ID'],
-                'address' => $application['business_Address'],
-                'applicationStatus' => $application['application_Status'],
-                'submittedAt' => $application['application_Date'],
-                'reviewedAt' => $application['application_ReviewedAt'],
+                'applicationId' => $this->applications->extractApplicationId($application),
+                'storeName' => $application['store_Name'] ?? $application['store_name'] ?? null,
+                'taxId' => $application['tax_ID'] ?? $application['tax_id'] ?? null,
+                'address' => $application['store_Address'] ?? $application['store_address'] ?? null,
+                'applicationStatus' => $appStatus,
+                'docVerifiedStatus' => $application['doc_verified_status'] ?? 'Pending Verification',
+                'submittedAt' => $application['application_Date'] ?? $application['application_date'] ?? $application['created_at'] ?? null,
+                'reviewedAt' => $application['application_ReviewedAt'] ?? $application['reviewed_at'] ?? null,
+                'trialEndsAt' => $trial['trialEndsAt'],
+                'trialDaysRemaining' => $trial['trialDaysRemaining'],
+                'branches' => $this->applications->branchesForApplication($applicationId),
             ],
         ];
     }
@@ -418,10 +988,13 @@ final class SellerApplicationService
     {
         $this->assertAdmin($admin);
         $allowedStatuses = [
+            SellerApplicationStatus::DEFERRED,
             SellerApplicationStatus::PENDING,
             SellerApplicationStatus::REVISION_REQUESTED,
             SellerApplicationStatus::APPROVED,
             SellerApplicationStatus::REJECTED,
+            SellerApplicationStatus::BANNED,
+            SellerApplicationStatus::TRIAL_EXPIRED,
         ];
         if ($status !== null && !in_array($status, $allowedStatuses, true)) {
             throw new SellerApplicationApiException(422, 'Invalid application status filter.');
@@ -429,9 +1002,10 @@ final class SellerApplicationService
 
         $applications = $this->applications->all($status);
         foreach ($applications as &$application) {
-            $application['documents'] = $this->applications->documentsForApplication(
-                (int) $application['application_ID']
-            );
+            $appId = $this->applications->extractApplicationId($application);
+            $application['documents'] = $this->applications->documentsForApplication($appId);
+            $application['branches'] = $this->applications->branchesForApplication($appId);
+            $application['trial'] = $this->applications->computeTrialState($application);
         }
         unset($application);
 
@@ -479,33 +1053,48 @@ final class SellerApplicationService
             if ($application === null) {
                 throw new SellerApplicationApiException(404, 'Application not found.');
             }
-            if (!in_array($application['application_Status'], [
+            $currentStatus = $this->applications->extractStatus($application);
+            if (!in_array($currentStatus, [
                 SellerApplicationStatus::PENDING,
+                SellerApplicationStatus::DEFERRED,
                 SellerApplicationStatus::REVISION_REQUESTED,
+                SellerApplicationStatus::APPROVED,
+                SellerApplicationStatus::TRIAL_EXPIRED,
             ], true)) {
                 throw new SellerApplicationApiException(409, 'A final decision has already been recorded.');
             }
 
+            $applicantUserId = $this->applications->extractUserId($application);
+            $storeName = (string) ($application['store_Name'] ?? $application['store_name'] ?? 'Store');
+
             if ($decision === 'APPROVE') {
-                $customer = $this->users->findCustomer((int) $application['user_ID']);
-                $user = $this->users->findActiveUser((int) $application['user_ID']);
+                $customer = $this->users->findCustomer($applicantUserId);
+                $user = $this->users->findActiveUser($applicantUserId);
                 if ($customer === null || $user === null) {
                     throw new SellerApplicationApiException(409, 'The applicant account is incomplete.');
                 }
                 $this->users->promoteToSeller(
-                    (int) $application['user_ID'],
+                    $applicantUserId,
                     $customer,
                     $user,
-                    (string) $application['store_Name']
+                    $storeName
                 );
                 $status = SellerApplicationStatus::APPROVED;
-                $auditReason = $reason ?? 'Approved by administrator.';
+                $auditReason = $reason ?? 'Documentation verified and approved by administrator.';
             } elseif ($decision === 'REJECT') {
                 if ($reason === null || $reason === '') {
                     throw new SellerApplicationApiException(422, 'A reason is required to reject an application.');
                 }
+                $this->applications->expireTrialAndRevertUser($applicantUserId, $applicationId, SellerApplicationStatus::REJECTED);
                 $status = SellerApplicationStatus::REJECTED;
                 $auditReason = $reason;
+            } elseif ($decision === 'BAN' || $decision === 'BLOCK') {
+                $banReason = ($reason !== null && $reason !== '')
+                    ? $reason
+                    : 'Blocked/banned due to unresponsive or non-cooperative seller conduct.';
+                $this->applications->banSeller($applicantUserId, $applicationId, $banReason);
+                $status = SellerApplicationStatus::BANNED;
+                $auditReason = $banReason;
             } elseif ($decision === 'REQUEST_REVISION') {
                 if ($reason === null || $reason === '') {
                     throw new SellerApplicationApiException(422, 'Revision details are required.');
@@ -513,15 +1102,15 @@ final class SellerApplicationService
                 $status = SellerApplicationStatus::REVISION_REQUESTED;
                 $auditReason = $reason;
             } else {
-                throw new SellerApplicationApiException(422, 'Choose approve, reject, or request_revision.');
+                throw new SellerApplicationApiException(422, 'Choose approve, reject, ban, or request_revision.');
             }
 
             $this->applications->updateDecision($applicationId, $adminId, $status);
             $this->applications->logAudit($applicationId, $adminId, $decision, $auditReason);
             $this->notify(
-                (int) $application['user_ID'],
-                'Seller application update',
-                "Your seller application status is {$status}. {$auditReason}"
+                $applicantUserId,
+                'Seller application & policy update',
+                "Status: {$status}. {$auditReason}"
             );
             $this->database->commit();
         } catch (Throwable $error) {
@@ -534,22 +1123,75 @@ final class SellerApplicationService
         return ['status' => 200, 'message' => 'Application decision recorded.'];
     }
 
-    private function validateInfo(array $info): array
+    private function parseBranches(mixed $rawBranches): array
+    {
+        if (is_array($rawBranches)) {
+            return $rawBranches;
+        }
+        if (!is_string($rawBranches) || trim($rawBranches) === '') {
+            return [];
+        }
+        $decoded = json_decode($rawBranches, true);
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    private function validateInfo(array $info, bool $isDeferred, int $userId): array
     {
         $validated = [];
         foreach ([
-            'store_name' => ['Store name', 150],
+            'store_name' => ['Store name', 100],
             'tax_id' => ['Tax ID', 100],
-            'address' => ['Business address', 500],
+            'address' => ['Business address', 255],
         ] as $key => [$label, $maximumLength]) {
-            $value = $info[$key] ?? null;
-            if (!is_string($value) || trim($value) === '' || strlen(trim($value)) > $maximumLength) {
+            $raw = $info[$key] ?? null;
+            $trimmed = is_string($raw) ? trim($raw) : '';
+            if ($trimmed === '') {
+                if ($isDeferred) {
+                    if ($key === 'store_name') {
+                        $validated[$key] = "Pending Store #{$userId}";
+                    } elseif ($key === 'address') {
+                        $validated[$key] = 'Pending Business Address';
+                    } else {
+                        $validated[$key] = null;
+                    }
+                    continue;
+                }
+                throw new SellerApplicationApiException(422, "{$label} is required.");
+            }
+            if (strlen($trimmed) > $maximumLength) {
                 throw new SellerApplicationApiException(
                     422,
-                    "{$label} is required and must be no longer than {$maximumLength} characters."
+                    "{$label} must be no longer than {$maximumLength} characters."
                 );
             }
-            $validated[$key] = trim($value);
+            $validated[$key] = $trimmed;
+        }
+
+        foreach ([
+            'seller_type' => 100,
+            'doc_type' => 120,
+            'id_type' => 100,
+            'registered_name' => 200,
+            'region' => 120,
+            'province' => 120,
+            'municipality' => 120,
+            'barangay' => 120,
+            'zip_code' => 20,
+            'business_email' => 190,
+            'business_phone' => 40,
+            'vat_status' => 50,
+            'sworn_declaration' => 10,
+        ] as $key => $maxLen) {
+            $raw = $info[$key] ?? null;
+            $trimmed = is_string($raw) ? trim($raw) : '';
+            $validated[$key] = $trimmed === '' ? null : substr($trimmed, 0, $maxLen);
+        }
+
+        foreach (['latitude', 'longitude'] as $coordKey) {
+            $rawCoord = $info[$coordKey] ?? null;
+            $validated[$coordKey] = ($rawCoord !== null && $rawCoord !== '' && is_numeric($rawCoord))
+                ? (float) $rawCoord
+                : null;
         }
 
         return $validated;
@@ -564,14 +1206,23 @@ final class SellerApplicationService
 
     private function notify(int $userId, string $title, string $message): void
     {
-        $query = $this->database->prepare(
-            'INSERT INTO NOTIFICATIONS (user_ID, notificationTitle, notificationMessage) VALUES (:user_id, :title, :message)'
-        );
-        $query->execute([
-            'user_id' => $userId,
-            'title' => $title,
-            'message' => $message,
-        ]);
+        try {
+            $stmt = $this->database->prepare('SHOW TABLES LIKE :t');
+            $stmt->execute(['t' => 'NOTIFICATIONS']);
+            if ($stmt->fetchColumn() === false) {
+                return;
+            }
+            $query = $this->database->prepare(
+                'INSERT INTO NOTIFICATIONS (user_ID, notificationTitle, notificationMessage) VALUES (:user_id, :title, :message)'
+            );
+            $query->execute([
+                'user_id' => $userId,
+                'title' => $title,
+                'message' => $message,
+            ]);
+        } catch (Throwable $e) {
+            error_log('Seller notification insert skipped/failed: ' . $e->getMessage());
+        }
     }
 }
 
@@ -585,8 +1236,16 @@ final class SellerApplicationController
         $this->sessions = new SessionManager();
     }
 
+    private function applyCors(): void
+    {
+        if (function_exists('mithi_apply_cors')) {
+            mithi_apply_cors();
+        }
+    }
+
     public function handle(): never
     {
+        $this->applyCors();
         header('Cache-Control: no-store');
         try {
             $this->sessions->start();
@@ -606,6 +1265,9 @@ final class SellerApplicationController
             if ($action === 'submit') {
                 $this->requireMethod('POST');
                 $this->sendJson($this->service->submit($user, $_POST, $_FILES));
+            } elseif ($action === 'my_status') {
+                $this->requireMethod('GET');
+                $this->sendJson($this->service->myStatus($user));
             } elseif ($action === 'status') {
                 $this->requireMethod('GET');
                 $this->sendJson($this->service->status(
@@ -655,7 +1317,13 @@ final class SellerApplicationController
                 ...($error->details === [] ? [] : ['errors' => $error->details]),
             ], $error->httpStatus);
         } catch (Throwable $error) {
-            error_log('Seller applications API error: ' . $error->getMessage());
+            error_log(sprintf(
+                'Seller applications API error [%s]: %s in %s:%d',
+                $error::class,
+                $error->getMessage(),
+                $error->getFile(),
+                $error->getLine()
+            ));
             $this->sendJson([
                 'status' => 500,
                 'message' => 'The request could not be completed. Please try again later.',

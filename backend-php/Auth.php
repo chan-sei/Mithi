@@ -1,25 +1,38 @@
 <?php
 declare(strict_types=1);
 
-$allowedOrigins = [
-    'https://mithi-app.onrender.com',
-    'http://localhost:5173',
-];
-$origin = $_SERVER['HTTP_ORIGIN'] ?? '';
-if (in_array($origin, $allowedOrigins, true)) {
-    header("Access-Control-Allow-Origin: $origin");
-    header('Access-Control-Allow-Credentials: true');
-    header('Vary: Origin');
-    header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-CSRF-Token');
-    header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS');
-}
-
-if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
-    http_response_code(200);
-    exit;
-}
-
 require_once __DIR__ . '/database.php';
+
+if (!function_exists('mithi_apply_cors')) {
+    function mithi_apply_cors(): void
+    {
+        if (headers_sent()) {
+            return;
+        }
+
+        $allowedOrigins = [
+            'https://mithi-app.onrender.com',
+            'http://localhost:5173',
+            'http://127.0.0.1:5173',
+        ];
+        $origin = trim((string) ($_SERVER['HTTP_ORIGIN'] ?? ''));
+
+        if ($origin !== '' && in_array($origin, $allowedOrigins, true)) {
+            header("Access-Control-Allow-Origin: {$origin}");
+            header('Access-Control-Allow-Credentials: true');
+            header('Vary: Origin');
+        }
+        header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-CSRF-Token, X-Mithi-Session');
+        header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS');
+
+        if (strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? '')) === 'OPTIONS') {
+            http_response_code(204);
+            exit;
+        }
+    }
+}
+
+mithi_apply_cors();
 
 final class ApiException extends RuntimeException
 {
@@ -40,16 +53,17 @@ final class ApiRequest
 {
     public static function readJson(): array
     {
-        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
+        if (strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? '')) !== 'POST') {
             throw new ApiException(405, 'Use a POST request.');
         }
-        $contentType = strtolower(trim(explode(';', $_SERVER['CONTENT_TYPE'] ?? '')[0]));
+        $contentType = strtolower(trim(explode(';', (string) ($_SERVER['CONTENT_TYPE'] ?? ''))[0]));
         $contentLength = (int) ($_SERVER['CONTENT_LENGTH'] ?? 0);
         if ($contentType === 'application/json') {
             if ($contentLength > 32768) {
                 throw new ApiException(413, 'Request is too large.');
             }
-            $body = json_decode(file_get_contents('php://input'), true);
+            $raw = file_get_contents('php://input');
+            $body = json_decode($raw !== false ? $raw : '', true);
             if (!is_array($body)) {
                 throw new ApiException(400, 'Malformed JSON request.');
             }
@@ -69,12 +83,14 @@ final class JsonResponse
 {
     public static function send(int $status, array $body): never
     {
-        if (ob_get_level() > 0) {
-            ob_clean();
+        while (ob_get_level() > 0) {
+            ob_end_clean();
         }
         http_response_code($status);
-        header('Content-Type: application/json; charset=utf-8');
-        header('Cache-Control: no-store');
+        if (!headers_sent()) {
+            header('Content-Type: application/json; charset=utf-8');
+            header('Cache-Control: no-store');
+        }
         echo json_encode($body, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
         exit;
     }
@@ -150,14 +166,27 @@ final class SessionManager
         return hash('sha256', 'mithi_auth_token_v1:' . $secret, true);
     }
 
+    private function shouldUseSecureCookie(): bool
+    {
+        if (!empty($_SERVER['HTTPS']) && strtolower((string) $_SERVER['HTTPS']) !== 'off') {
+            return true;
+        }
+        $forwardedProto = strtolower((string) ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''));
+        if ($forwardedProto === 'https') {
+            return true;
+        }
+        $host = strtolower((string) ($_SERVER['HTTP_HOST'] ?? ''));
+        return !str_starts_with($host, 'localhost') && !str_starts_with($host, '127.0.0.1');
+    }
+
     public function issueToken(int $userId, string $role): string
     {
         $payload = json_encode([
             'uid' => $userId,
             'role' => $role,
-            'exp' => time() + (86400 * 7), // 7 days
+            'exp' => time() + (86400 * 7),
         ]);
-        $b64 = rtrim(strtr(base64_encode($payload), '+/', '-_'), '=');
+        $b64 = rtrim(strtr(base64_encode((string) $payload), '+/', '-_'), '=');
         $sig = rtrim(strtr(base64_encode(hash_hmac('sha256', $b64, $this->signingSecret(), true)), '+/', '-_'), '=');
         return $b64 . '.' . $sig;
     }
@@ -188,17 +217,16 @@ final class SessionManager
         return '';
     }
 
-    public function verifyBearerToken(): ?array
+    public function verifyTokenString(?string $rawToken): ?array
     {
-        $header = $this->extractBearerHeader();
-        if ($header === '') {
+        if (!is_string($rawToken) || trim($rawToken) === '') {
             return null;
         }
-        $rawToken = preg_match('/^Bearer\s+(.+)$/i', $header, $m) ? trim($m[1]) : $header;
-        if (!preg_match('/^([A-Za-z0-9\-_]+)\.([A-Za-z0-9\-_]+)$/', $rawToken, $parts)) {
+        $token = preg_match('/^Bearer\s+(.+)$/i', trim($rawToken), $m) ? trim($m[1]) : trim($rawToken);
+        if (!preg_match('/^([A-Za-z0-9\-_]+)\.([A-Za-z0-9\-_]+)$/', $token, $parts)) {
             return null;
         }
-        [$full, $b64, $sig] = $parts;
+        [, $b64, $sig] = $parts;
         $expected = rtrim(strtr(base64_encode(hash_hmac('sha256', $b64, $this->signingSecret(), true)), '+/', '-_'), '=');
         if (!hash_equals($expected, $sig)) {
             return null;
@@ -214,31 +242,13 @@ final class SessionManager
         ];
     }
 
-    public function start(): void
+    public function verifyBearerToken(): ?array
     {
-        if (session_status() === PHP_SESSION_ACTIVE) {
-            if (empty($_SESSION['user_id'])) {
-                $tokenUser = $this->verifyBearerToken();
-                if ($tokenUser !== null) {
-                    $_SESSION['user_id'] = $tokenUser['user_id'];
-                    $_SESSION['user_role'] = $tokenUser['user_role'];
-                }
-            }
-            return;
-        }
-        session_name('mithi_session');
-        session_set_cookie_params([
-            'lifetime' => 0,
-            'path' => '/',
-            'secure' => true,
-            'httponly' => true,
-            'samesite' => 'None',
-        ]);
-        ini_set('session.use_strict_mode', '1');
-        ini_set('session.use_only_cookies', '1');
-        session_start();
+        return $this->verifyTokenString($this->extractBearerHeader());
+    }
 
-        // Fallback: restore session user from Bearer token if cross-site cookie was blocked
+    private function restoreFromBearerIfEmpty(): void
+    {
         if (empty($_SESSION['user_id'])) {
             $tokenUser = $this->verifyBearerToken();
             if ($tokenUser !== null) {
@@ -246,6 +256,31 @@ final class SessionManager
                 $_SESSION['user_role'] = $tokenUser['user_role'];
             }
         }
+    }
+
+    public function start(): void
+    {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            $this->restoreFromBearerIfEmpty();
+            return;
+        }
+
+        $secure = $this->shouldUseSecureCookie();
+        $sameSite = $secure ? 'None' : 'Lax';
+
+        session_name(($_SERVER['HTTP_X_MITHI_SESSION'] ?? '') === 'seller' ? 'mithi_seller_session' : 'mithi_session');
+        session_set_cookie_params([
+            'lifetime' => 0,
+            'path' => '/',
+            'secure' => $secure,
+            'httponly' => true,
+            'samesite' => $sameSite,
+        ]);
+        ini_set('session.use_strict_mode', '1');
+        ini_set('session.use_only_cookies', '1');
+        session_start();
+
+        $this->restoreFromBearerIfEmpty();
     }
 
     public function completeLogin(int $userId, string $role): string
@@ -262,15 +297,15 @@ final class SessionManager
         $this->start();
         $_SESSION = [];
 
-        if (ini_get('session.use_cookies')) {
+        if (ini_get('session.use_cookies') && !headers_sent()) {
             $cookie = session_get_cookie_params();
             setcookie(session_name(), '', [
                 'expires' => time() - 42000,
-                'path' => $cookie['path'],
-                'domain' => $cookie['domain'],
-                'secure' => true,
+                'path' => $cookie['path'] ?: '/',
+                'domain' => $cookie['domain'] ?: '',
+                'secure' => (bool) ($cookie['secure'] ?? $this->shouldUseSecureCookie()),
                 'httponly' => true,
-                'samesite' => 'None',
+                'samesite' => (string) ($cookie['samesite'] ?? ($this->shouldUseSecureCookie() ? 'None' : 'Lax')),
             ]);
         }
 
@@ -369,13 +404,13 @@ final class AuthService
             }
             throw $error;
         }
-        $token = $this->sessions->completeLogin((int) $nextUserId, $role);
+        $token = $this->sessions->completeLogin($nextUserId, $role);
         return new ApiResult(201, [
             'success' => true,
             'message' => 'Account created.',
             'token' => $token,
             'user' => [
-                'id' => (int) $nextUserId,
+                'id' => $nextUserId,
                 'first_name' => $firstName,
                 'last_name' => $lastName,
                 'name' => self::formatFullName($firstName, $lastName),
@@ -429,7 +464,9 @@ final class AuthService
             }
             $this->database->commit();
         } catch (Throwable $error) {
-            $this->database->rollBack();
+            if ($this->database->inTransaction()) {
+                $this->database->rollBack();
+            }
             throw $error;
         }
     }
@@ -673,6 +710,21 @@ final class ReviewsHandler
         return [(int) $rating, $comment];
     }
 
+    private function envValue(string $key): string
+    {
+        $val = getenv($key);
+        if (is_string($val) && trim($val) !== '') {
+            return trim($val);
+        }
+        if (isset($_ENV[$key]) && is_string($_ENV[$key]) && trim($_ENV[$key]) !== '') {
+            return trim($_ENV[$key]);
+        }
+        if (isset($_SERVER[$key]) && is_string($_SERVER[$key]) && trim($_SERVER[$key]) !== '') {
+            return trim($_SERVER[$key]);
+        }
+        return '';
+    }
+
     private function saveOptionalPhoto(?array $file): ?string
     {
         if ($file === null || ($file['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
@@ -702,24 +754,86 @@ final class ReviewsHandler
             throw new ApiException(422, 'Use a valid JPEG, PNG, or WebP photo.');
         }
 
-        $dir = __DIR__ . '/images/reviews';
-        if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) {
-            throw new ApiException(500, 'Could not prepare the review photo folder.');
+        $cloudName = $this->envValue('CLOUDINARY_CLOUD_NAME');
+        $apiKey = $this->envValue('CLOUDINARY_API_KEY');
+        $apiSecret = $this->envValue('CLOUDINARY_API_SECRET');
+        $uploadPreset = $this->envValue('CLOUDINARY_UPLOAD_PRESET');
+
+        if ($cloudName === '' && ($apiKey === '' || $apiSecret === '')) {
+            $cloudinaryUrl = $this->envValue('CLOUDINARY_URL');
+            if ($cloudinaryUrl !== '' && preg_match('#^cloudinary://([^:]+):([^@]+)@([^/?]+)#i', $cloudinaryUrl, $m)) {
+                $apiKey = urldecode($m[1]);
+                $apiSecret = urldecode($m[2]);
+                $cloudName = $m[3];
+            }
         }
 
-        $filename = bin2hex(random_bytes(16)) . '.' . $allowed[$mime];
-        $path = $dir . DIRECTORY_SEPARATOR . $filename;
-        if (!move_uploaded_file($tmp, $path)) {
-            throw new ApiException(500, 'Could not save the review photo.');
+        if ($cloudName === '') {
+            throw new ApiException(500, 'Cloudinary cloud name is not configured on the server.');
+        }
+        if (!function_exists('curl_init') || !class_exists('CURLFile')) {
+            throw new ApiException(500, 'PHP cURL extension is required for Cloudinary uploads.');
         }
 
-        return '/api/images/reviews/' . $filename;
+        $folder = 'mithi/reviews';
+        $originalName = (string) ($file['name'] ?? ('review.' . $allowed[$mime]));
+        $postFields = [
+            'file' => new CURLFile($tmp, $mime, $originalName),
+            'folder' => $folder,
+        ];
+
+        if ($apiKey !== '' && $apiSecret !== '') {
+            $timestamp = time();
+            $postFields['api_key'] = $apiKey;
+            $postFields['timestamp'] = (string) $timestamp;
+            $postFields['signature'] = sha1("folder={$folder}&timestamp={$timestamp}" . $apiSecret);
+        } elseif ($uploadPreset !== '') {
+            $postFields['upload_preset'] = $uploadPreset;
+        } else {
+            throw new ApiException(500, 'Cloudinary credentials or upload preset are not configured.');
+        }
+
+        $ch = curl_init("https://api.cloudinary.com/v1_1/{$cloudName}/image/upload");
+        if ($ch === false) {
+            throw new ApiException(502, 'Could not initialize Cloudinary upload.');
+        }
+
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_POSTFIELDS => $postFields,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_TIMEOUT => 30,
+        ]);
+
+        $raw = curl_exec($ch);
+        $curlErr = curl_error($ch);
+        $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+
+        if ($raw === false || $curlErr !== '') {
+            error_log('Cloudinary review upload cURL error: ' . $curlErr);
+            throw new ApiException(502, 'Could not reach Cloudinary image service.');
+        }
+
+        $decoded = json_decode((string) $raw, true);
+        $secureUrl = is_array($decoded) ? trim((string) ($decoded['secure_url'] ?? '')) : '';
+
+        if ($httpCode < 200 || $httpCode >= 300 || $secureUrl === '') {
+            $cloudMsg = is_array($decoded) && !empty($decoded['error']['message'])
+                ? (string) $decoded['error']['message']
+                : 'Cloudinary rejected the review photo.';
+            error_log("Cloudinary review upload failed ({$httpCode}): {$cloudMsg}");
+            throw new ApiException(502, $cloudMsg);
+        }
+
+        return $secureUrl;
     }
 
     private function hasColumn(string $table, string $column): bool
     {
-        $stmt = $this->database->query("SHOW COLUMNS FROM `{$table}` LIKE '{$column}'");
-        return $stmt !== false && $stmt->fetch() !== false;
+        $stmt = $this->database->prepare("SHOW COLUMNS FROM `{$table}` LIKE :column_name");
+        $stmt->execute(['column_name' => $column]);
+        return $stmt->fetch() !== false;
     }
 }
 

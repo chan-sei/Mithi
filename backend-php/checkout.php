@@ -420,8 +420,8 @@ final class CheckoutProcessor
             $userQuery = $this->conn->prepare('SELECT role, status FROM users WHERE id = ?');
             $userQuery->execute([$userId]);
             $user = $userQuery->fetch();
-            if (!$user || strtolower((string) $user['role']) !== 'customer' || strtolower((string) $user['status']) !== 'active') {
-                return ['success' => false, 'message' => 'Only active customers can use demo payments.', 'order_no' => null];
+            if (!$user || !in_array(strtolower((string) $user['role']), ['customer', 'seller'], true) || strtolower((string) $user['status']) !== 'active') {
+                return ['success' => false, 'message' => 'Only active customer or seller accounts can use demo payments.', 'order_no' => null];
             }
         }
         if (!in_array($paymentMethod, self::PAYMENT_METHODS, true)) {

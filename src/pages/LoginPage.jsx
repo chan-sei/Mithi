@@ -136,6 +136,11 @@ export default function LoginPage() {
     setLoginLoading(true);
     try {
       const res = await authApi.login(loginEmail, loginPw);
+      if (String(res.user?.role || '').toLowerCase() === 'seller') {
+        await authApi.logout();
+        navigate('/seller/login', { replace: true });
+        return;
+      }
       try {
         localStorage.setItem('mithi_user', JSON.stringify(res.user || {}));
         if (rememberMe && loginEmail.trim()) {
@@ -145,27 +150,22 @@ export default function LoginPage() {
         }
       } catch { /* storage full */ }
 
-      if (String(res.user?.role || '').toLowerCase() === 'admin') {
-        navigate('/admin/finance', { replace: true });
-        return;
-      }
-
       const pending = takePendingCart();
       if (pending) {
         try {
           await cartApi.add(pending.id, pending.qty || 1);
           showToast(`${pending.name} is in your cart — almost yours!`, 'success');
-          setTimeout(() => navigate('/cart'), 900);
+          navigate('/cart');
           return;
         } catch {
           showToast(`Welcome back, ${res.user.name}! Re-add ${pending.name} from the shop when ready.`, 'info');
-          setTimeout(() => navigate('/home'), 1200);
+          navigate('/home');
           return;
         }
       }
 
       showToast(`Welcome back, ${res.user.name}!`, 'success');
-      setTimeout(() => navigate('/home'), 1000);
+      navigate('/home');
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
@@ -262,7 +262,7 @@ export default function LoginPage() {
 
               <form className="space-y-3" noValidate onSubmit={handleLogin}>
                 <TextField
-                  id="email" label="Your Email" placeholder="name@example.com"
+                  id="email" label="Your Email or Username" placeholder="name@example.com or username"
                   autoComplete="username" value={loginEmail} onChange={e => setLoginEmail(e.target.value)}
                 />
                 <PasswordField

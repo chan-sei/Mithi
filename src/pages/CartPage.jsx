@@ -1,9 +1,90 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import Navbar from "../components/shared/Navbar";
-import Footer from "../components/shared/Footer";
 import Toast from "../components/shared/Toast";
-import { cartApi, authApi } from "../api/auth";
+import { API_BASE, cartApi, authApi } from "../api/auth";
+
+async function fetchActiveFlashSalesMap() {
+  try {
+    const res = await fetch(`${API_BASE}/flash_sales.php`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "list" }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.success === false || !Array.isArray(data.flash_sales)) {
+      return new Map();
+    }
+    const map = new Map();
+    for (const sale of data.flash_sales) {
+      const pid = Number(sale.product_id);
+      const flashPrice = Number(sale.flash_price);
+      if (Number.isSafeInteger(pid) && pid > 0 && flashPrice > 0) {
+        map.set(pid, {
+          flashPrice,
+          originalPrice: Number(sale.original_price) || 0,
+          flashStock: Number(sale.flash_stock) || 0,
+          endsAt: sale.ends_at || null,
+        });
+      }
+    }
+    return map;
+  } catch {
+    return new Map();
+  }
+}
+
+function resolveItemPricing(item, flashMap) {
+  const pid = Number(item.product_id ?? item.id);
+  const flash = flashMap?.get(pid);
+  const qty = Math.max(1, Number(item.quantity || 1));
+  const backendSubtotal = Number(item.subtotal);
+  const backendUnit =
+    Number(item.unit_price ?? item.price) ||
+    (Number.isFinite(backendSubtotal) && backendSubtotal > 0
+      ? backendSubtotal / qty
+      : 0);
+
+  const flashActive =
+    flash &&
+    Number(flash.flashPrice) > 0 &&
+    (Boolean(flash.endsAt) === false ||
+      new Date(String(flash.endsAt).replace(" ", "T")).getTime() > Date.now());
+
+  if (flashActive) {
+    const unit =
+      backendUnit > 0
+        ? Math.min(backendUnit, Number(flash.flashPrice))
+        : Number(flash.flashPrice);
+    const originalUnit =
+      Number(item.original_price) > unit
+        ? Number(item.original_price)
+        : Number(flash.originalPrice) > unit
+          ? Number(flash.originalPrice)
+          : backendUnit > unit
+            ? backendUnit
+            : 0;
+    return {
+      unitPrice: unit,
+      originalUnitPrice: originalUnit,
+      subtotal: Math.round(unit * qty * 100) / 100,
+      isFlashSale: true,
+    };
+  }
+
+  return {
+    unitPrice: backendUnit,
+    originalUnitPrice:
+      Number(item.original_price) > backendUnit
+        ? Number(item.original_price)
+        : 0,
+    subtotal: Number.isFinite(backendSubtotal)
+      ? backendSubtotal
+      : backendUnit * qty,
+    isFlashSale: false,
+  };
+}
 
 function CartItem({
   item,
@@ -29,6 +110,11 @@ function CartItem({
   const stockCount = Number(item.stock ?? 0);
   const isOutOfStock = stockCount <= 0;
   const reachedMaxStock = item.quantity >= stockCount;
+  const displaySubtotal = Number(item.effective_subtotal ?? item.subtotal ?? 0);
+  const originalSubtotal =
+    Number(item.original_unit_price || 0) > Number(item.unit_price || 0)
+      ? Number(item.original_unit_price) * Math.max(1, Number(item.quantity || 1))
+      : 0;
 
   function handleIncrementClick() {
     if (busy) return;
@@ -322,33 +408,53 @@ function CartItem({
       <div className="cart-item-price" style={{ textAlign: "right" }}>
         <div
           style={{
-            fontSize: 18,
-            fontWeight: 700,
-            color: "var(--orange)",
+            display: "inline-flex",
+            alignItems: "baseline",
+            justifyContent: "flex-end",
+            gap: 6,
+            flexWrap: "wrap",
             marginBottom: 4,
           }}
         >
-          ₱
-          {Number(item.subtotal || 0).toLocaleString("en-PH", {
-            minimumFractionDigits: 2,
-          })}
+          <span
+            style={{
+              fontSize: 18,
+              fontWeight: 700,
+              color: "var(--orange)",
+            }}
+          >
+            {peso(displaySubtotal)}
+          </span>
+          {originalSubtotal > displaySubtotal && (
+            <span
+              style={{
+                fontSize: 12,
+                color: "var(--muted)",
+                textDecoration: "line-through",
+              }}
+            >
+              {peso(originalSubtotal)}
+            </span>
+          )}
         </div>
-        <button
-          type="button"
-          onClick={() => onRemove(item.cart_item_id)}
-          disabled={busy}
-          style={{
-            background: "none",
-            border: 0,
-            color: "#E5484D",
-            fontSize: 12,
-            fontWeight: 600,
-            cursor: "pointer",
-            textDecoration: "underline",
-          }}
-        >
-          Remove
-        </button>
+        <div>
+          <button
+            type="button"
+            onClick={() => onRemove(item.cart_item_id)}
+            disabled={busy}
+            style={{
+              background: "none",
+              border: 0,
+              color: "#E5484D",
+              fontSize: 12,
+              fontWeight: 600,
+              cursor: "pointer",
+              textDecoration: "underline",
+            }}
+          >
+            Remove
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -683,6 +789,7 @@ export default function CartPage() {
   const [carts, setCarts] = useState([]);
   const [activeCartId, setActiveCartId] = useState(null);
   const [items, setItems] = useState([]);
+  const [flashMap, setFlashMap] = useState(() => new Map());
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [budgetLimit, setBudgetLimit] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("All");
@@ -694,9 +801,20 @@ export default function CartPage() {
   const [toast, setToast] = useState({ message: "", type: "info" });
   const navigate = useNavigate();
 
-  function applyCart(data, selectAll = false) {
+  function applyCart(data, selectAll = false, overrideFlashMap = null) {
+    const mapToUse = overrideFlashMap || flashMap;
     const safeData = data || {};
-    const cartItems = Array.isArray(safeData.items) ? safeData.items : [];
+    const rawItems = Array.isArray(safeData.items) ? safeData.items : [];
+    const cartItems = rawItems.map((item) => {
+      const pricing = resolveItemPricing(item, mapToUse);
+      return {
+        ...item,
+        unit_price: pricing.unitPrice,
+        original_unit_price: pricing.originalUnitPrice,
+        effective_subtotal: pricing.subtotal,
+        is_flash_sale: pricing.isFlashSale,
+      };
+    });
     const userCarts = Array.isArray(safeData.carts) ? safeData.carts : [];
     const currentId =
       safeData.active_cart_id != null
@@ -813,10 +931,11 @@ export default function CartPage() {
 
   useEffect(() => {
     let cancelled = false;
-    callCartEndpoint("get")
-      .then((res) => {
+    Promise.all([callCartEndpoint("get"), fetchActiveFlashSalesMap()])
+      .then(([res, salesMap]) => {
         if (cancelled) return;
-        applyCart(res.data, true);
+        setFlashMap(salesMap);
+        applyCart(res.data, true, salesMap);
       })
       .catch((err) => {
         if (cancelled) return;
@@ -830,6 +949,12 @@ export default function CartPage() {
       cancelled = true;
     };
   }, []);
+
+  const selectedItems = items.filter((item) =>
+    selectedIds.has(Number(item.cart_item_id)),
+  );
+  const parsedBudget = Number(budgetLimit);
+  const hasBudget = budgetLimit !== "" && parsedBudget > 0;
 
   async function handleSwitchCart(targetCartId) {
     if (Number(targetCartId) === Number(activeCartId) || busy) return;
@@ -1008,13 +1133,15 @@ export default function CartPage() {
     if (!hasBudget || selectedItems.length === 0 || busy) return;
 
     const sorted = [...selectedItems].sort(
-      (a, b) => Number(a.subtotal) - Number(b.subtotal),
+      (a, b) =>
+        Number(a.effective_subtotal ?? a.subtotal) -
+        Number(b.effective_subtotal ?? b.subtotal),
     );
     let running = 0;
     const overflowIds = [];
 
     for (const item of sorted) {
-      const sub = Number(item.subtotal || 0);
+      const sub = Number(item.effective_subtotal ?? item.subtotal ?? 0);
       if (running + sub <= parsedBudget) {
         running += sub;
       } else {
@@ -1149,9 +1276,6 @@ export default function CartPage() {
     }
   }
 
-  const selectedItems = items.filter((item) =>
-    selectedIds.has(Number(item.cart_item_id)),
-  );
   const outOfStockSelected = selectedItems.filter(
     (item) => Number(item.stock ?? 0) <= 0,
   );
@@ -1256,7 +1380,7 @@ export default function CartPage() {
   }
 
   const selectedTotal = selectedItems.reduce(
-    (sum, item) => sum + Number(item.subtotal || 0),
+    (sum, item) => sum + Number(item.effective_subtotal ?? item.subtotal ?? 0),
     0,
   );
   const allSelected = items.length > 0 && selectedItems.length === items.length;
@@ -1266,10 +1390,7 @@ export default function CartPage() {
       : items.length;
 
   const activeCart = carts.find((c) => Number(c.id) === Number(activeCartId));
-  const parsedBudget = Number(budgetLimit);
-  const overBudget =
-    budgetLimit !== "" && parsedBudget > 0 && selectedTotal > parsedBudget;
-  const hasBudget = budgetLimit !== "" && parsedBudget > 0;
+  const overBudget = hasBudget && selectedTotal > parsedBudget;
   const budgetPct = hasBudget
     ? Math.min(100, Math.round((selectedTotal / parsedBudget) * 100))
     : 0;
@@ -1298,12 +1419,16 @@ export default function CartPage() {
     return (
       <>
         <Navbar />
+        <Toast
+          message={toast.message}
+          type={toast.type}
+          onClose={() => setToast({ message: "", type: "info" })}
+        />
         <main
           style={{ padding: 60, textAlign: "center", color: "var(--muted)" }}
         >
           Loading your cart…
         </main>
-        <Footer />
       </>
     );
   }
@@ -1312,8 +1437,12 @@ export default function CartPage() {
     return (
       <>
         <Navbar />
+        <Toast
+          message={toast.message}
+          type={toast.type}
+          onClose={() => setToast({ message: "", type: "info" })}
+        />
         <LoginRequired message="Please log in to view your cart" />
-        <Footer />
       </>
     );
   }
@@ -1389,7 +1518,6 @@ export default function CartPage() {
             </button>
           </div>
         </main>
-        <Footer />
       </>
     );
   }
@@ -1939,111 +2067,109 @@ export default function CartPage() {
                       </div>
                     </div>
                   )}
+                </div>
 
+                <div
+                  className="cart-summary-breakdown"
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 12,
+                    marginBottom: 16,
+                    paddingBottom: 16,
+                    borderBottom: "1px solid #f0eade",
+                  }}
+                >
                   <div
-                    className="cart-summary-breakdown"
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 12,
-                      marginBottom: 16,
-                      paddingBottom: 16,
-                      borderBottom: "1px solid #f0eade",
-                    }}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        fontSize: 14,
-                      }}
-                    >
-                      <span style={{ color: "var(--muted)" }}>Subtotal</span>
-                      <span style={{ fontWeight: 600, color: "var(--slate)" }}>
-                        ₱
-                        {selectedTotal.toLocaleString("en-PH", {
-                          minimumFractionDigits: 2,
-                        })}
-                      </span>
-                    </div>
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        fontSize: 14,
-                      }}
-                    >
-                      <span style={{ color: "var(--muted)" }}>Shipping</span>
-                      <span style={{ fontWeight: 600, color: "var(--slate)" }}>
-                        Calculated at checkout
-                      </span>
-                    </div>
-                  </div>
-                  <div
-                    className="cart-summary-total"
                     style={{
                       display: "flex",
                       justifyContent: "space-between",
-                      fontSize: 18,
-                      fontWeight: 700,
-                      marginBottom: 20,
+                      fontSize: 14,
                     }}
                   >
-                    <span style={{ color: "var(--slate)" }}>Total</span>
-                    <span style={{ color: "var(--orange)" }}>
+                    <span style={{ color: "var(--muted)" }}>Subtotal</span>
+                    <span style={{ fontWeight: 600, color: "var(--slate)" }}>
                       ₱
                       {selectedTotal.toLocaleString("en-PH", {
                         minimumFractionDigits: 2,
                       })}
                     </span>
                   </div>
-                  {outOfStockSelected.length > 0 && (
-                    <div
-                      style={{
-                        marginBottom: 10,
-                        padding: "8px 12px",
-                        borderRadius: 8,
-                        background: "#fef2f2",
-                        border: "1px solid #fecaca",
-                        color: "#E5484D",
-                        fontSize: 12,
-                        fontWeight: 600,
-                      }}
-                    >
-                      Out of stock:{" "}
-                      {outOfStockSelected
-                        .map((it) => it.product_name)
-                        .join(", ")}
-                    </div>
-                  )}
-                  <button
-                    type="button"
-                    className="btn-primary"
+                  <div
                     style={{
-                      width: "100%",
-                      opacity: overBudget || hasStockIssue ? 0.55 : 1,
-                      cursor:
-                        overBudget || hasStockIssue ? "not-allowed" : "pointer",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      fontSize: 14,
                     }}
-                    onClick={proceedToCheckout}
-                    disabled={
-                      selectedItems.length === 0 || overBudget || hasStockIssue
-                    }
                   >
-                    {outOfStockSelected.length > 0
-                      ? "Product Out of Stock"
-                      : overBudget
-                        ? "Over Budget Limit"
-                        : "Proceed to Checkout"}
-                  </button>
+                    <span style={{ color: "var(--muted)" }}>Shipping</span>
+                    <span style={{ fontWeight: 600, color: "var(--slate)" }}>
+                      Calculated at checkout
+                    </span>
+                  </div>
                 </div>
+                <div
+                  className="cart-summary-total"
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    fontSize: 18,
+                    fontWeight: 700,
+                    marginBottom: 20,
+                  }}
+                >
+                  <span style={{ color: "var(--slate)" }}>Total</span>
+                  <span style={{ color: "var(--orange)" }}>
+                    ₱
+                    {selectedTotal.toLocaleString("en-PH", {
+                      minimumFractionDigits: 2,
+                    })}
+                  </span>
+                </div>
+                {outOfStockSelected.length > 0 && (
+                  <div
+                    style={{
+                      marginBottom: 10,
+                      padding: "8px 12px",
+                      borderRadius: 8,
+                      background: "#fef2f2",
+                      border: "1px solid #fecaca",
+                      color: "#E5484D",
+                      fontSize: 12,
+                      fontWeight: 600,
+                    }}
+                  >
+                    Out of stock:{" "}
+                    {outOfStockSelected
+                      .map((it) => it.product_name)
+                      .join(", ")}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{
+                    width: "100%",
+                    opacity: overBudget || hasStockIssue ? 0.55 : 1,
+                    cursor:
+                      overBudget || hasStockIssue ? "not-allowed" : "pointer",
+                  }}
+                  onClick={proceedToCheckout}
+                  disabled={
+                    selectedItems.length === 0 || overBudget || hasStockIssue
+                  }
+                >
+                  {outOfStockSelected.length > 0
+                    ? "Product Out of Stock"
+                    : overBudget
+                      ? "Over Budget Limit"
+                      : "Proceed to Checkout"}
+                </button>
               </div>
             </div>
           </>
         )}
       </main>
-
-      <Footer />
     </>
   );
 }

@@ -53,9 +53,6 @@ export default function LoginPage() {
           throw new Error('This is not a seller account. Create a seller account to continue.');
         }
         const storeResponse = await sellerApi.store();
-        if (!storeResponse.success) {
-          throw new Error(storeResponse.message || 'Could not load your shop. Please try again.');
-        }
         navigate(storeResponse.data?.store ? '/seller/dashboard' : '/seller/onboarding/shop');
       } catch (error) {
         formsApplyErrors(form, { identifier: error.message || 'We could not sign you in. Please try again.' });

@@ -49,34 +49,18 @@ final class OrderDeliveryUpdater
             $orderId = (int) $order['id'];
             $customerUserId = (int) $order['user_id'];
 
-            // 1. Update order payment state only when a pending COD payment is collected.
+            // 1. Update orders table (auto-mark COD as paid on delivery)
             $pdo->prepare("
                 UPDATE orders
                 SET status = :status,
-                    payment_status = CASE
-                        WHEN :s_check = 'delivered' AND EXISTS (
-                            SELECT 1 FROM payments
-                            WHERE order_id = :payment_order_id
-                              AND method = 'cod'
-                              AND status = 'pending'
-                        ) THEN 'paid'
-                        ELSE payment_status
-                    END,
+                    payment_status = CASE WHEN :s_check = 'delivered' THEN 'paid' ELSE payment_status END,
                     updated_at = NOW()
                 WHERE id = :id
             ")->execute([
                 'status' => $newStatus,
                 's_check' => $newStatus,
-                'payment_order_id' => $orderId,
                 'id' => $orderId,
             ]);
-            if ($newStatus === 'delivered') {
-                $pdo->prepare("
-                    UPDATE payments
-                    SET status = 'paid', paid_at = COALESCE(paid_at, NOW())
-                    WHERE order_id = :order_id AND method = 'cod' AND status = 'pending'
-                ")->execute(['order_id' => $orderId]);
-            }
 
             // 2. Upsert deliveries table (map 'to_ship' -> 'pending' for deliveries.status compatibility)
             $deliveryTableStatus = $newStatus === 'to_ship' ? 'pending' : $newStatus;

@@ -3,8 +3,6 @@ import { Link } from 'react-router-dom';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import Navbar from '../components/shared/Navbar';
-import Footer from '../components/shared/Footer';
-import Toast from '../components/shared/Toast';
 import { deliveryApi } from '../api/auth';
 
 const STEPS = [
@@ -15,9 +13,42 @@ const STEPS = [
   { key: 'delivered', label: 'Completed' },
 ];
 
-const CANCELABLE = ['pending', 'to_ship'];
-const TRACKABLE = ['to_ship', 'shipped', 'out_for_delivery'];
+const CANCELABLE = ['pending', 'processing', 'to_ship', 'approved'];
+const TRACKABLE = ['processing', 'to_ship', 'approved', 'shipped', 'out_for_delivery'];
 const GEO_CACHE_KEY = 'mithi_geo_cache_v1';
+
+function normalizeCustomerStatus(rawStatus) {
+  const s = String(rawStatus || '').toLowerCase().trim();
+  if (s === 'processing' || s === 'approved' || s === 'preparing') return 'to_ship';
+  if (s === 'in_transit') return 'shipped';
+  if (s === 'not_approved' || s === 'rejected' || s === 'canceled') return 'cancelled';
+  return s || 'pending';
+}
+
+function readAuthToken() {
+  try {
+    return (
+      localStorage.getItem('mithi_auth_token') ||
+      localStorage.getItem('mithi_token') ||
+      localStorage.getItem('token') ||
+      ''
+    );
+  } catch {
+    return '';
+  }
+}
+
+async function parseJsonSafely(res) {
+  const text = await res.text();
+  if (!text || !text.trim()) {
+    throw new Error(`Server returned an empty response (HTTP ${res.status}).`);
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`Invalid server response (HTTP ${res.status}): ${text.slice(0, 120)}`);
+  }
+}
 
 function readGeoCache() {
   try {
@@ -42,10 +73,11 @@ async function geocodePlace(placeQuery) {
     if (!Array.isArray(data) || data.length === 0) return null;
 
     const coords = { lat: Number(data[0].lat), lon: Number(data[0].lon) };
+    if (!Number.isFinite(coords.lat) || !Number.isFinite(coords.lon)) return null;
     try {
       cache[key] = coords;
       localStorage.setItem(GEO_CACHE_KEY, JSON.stringify(cache));
-    } catch { /* ignore storage quota */ }
+    } catch { }
     return coords;
   } catch {
     return null;
@@ -95,6 +127,7 @@ function LiveRouteMap({ order }) {
   const [statusText, setStatusText] = useState('Locating route coordinates…');
   const [routeMeta, setRouteMeta] = useState(null);
 
+  const normalizedStatus = normalizeCustomerStatus(order.status);
   const originLabel = [order.origin?.city, order.origin?.province].filter(Boolean).join(', ') || 'Seller Origin';
   const destLabel = [order.ship_to?.barangay, order.ship_to?.city, order.ship_to?.province].filter(Boolean).join(', ') || 'Destination';
 
@@ -117,8 +150,12 @@ function LiveRouteMap({ order }) {
 
       if (cancelled || !mapContainerRef.current) return;
 
-      const start = oCoords || dCoords || liveCoords;
-      const end = dCoords || oCoords || liveCoords;
+      const validLive =
+        liveCoords && Number.isFinite(liveCoords.lat) && Number.isFinite(liveCoords.lon)
+          ? liveCoords
+          : null;
+      const start = oCoords || dCoords || validLive;
+      const end = dCoords || oCoords || validLive;
       if (!start || !end) {
         setStatusText('Map coordinates unavailable for this address.');
         return;
@@ -148,10 +185,15 @@ function LiveRouteMap({ order }) {
         maxZoom: 19,
       }).addTo(map);
 
-      const linePoints = road?.latLngs || [
+      const linePoints = (road?.latLngs || [
         [start.lat, start.lon],
         [end.lat, end.lon],
-      ];
+      ]).filter(([lat, lon]) => Number.isFinite(lat) && Number.isFinite(lon));
+
+      if (linePoints.length === 0) {
+        setStatusText('Map coordinates unavailable for this address.');
+        return;
+      }
 
       const routeLine = L.polyline(linePoints, {
         color: '#ea580c',
@@ -173,10 +215,10 @@ function LiveRouteMap({ order }) {
       }
 
       let riderPos;
-      if (liveCoords && Number.isFinite(liveCoords.lat) && Number.isFinite(liveCoords.lon)) {
-        riderPos = [liveCoords.lat, liveCoords.lon];
+      if (validLive) {
+        riderPos = [validLive.lat, validLive.lon];
       } else {
-        const progress = order.status === 'out_for_delivery' ? 0.85 : order.status === 'shipped' ? 0.5 : 0.1;
+        const progress = normalizedStatus === 'out_for_delivery' ? 0.85 : normalizedStatus === 'shipped' ? 0.5 : 0.1;
         const pointIdx = Math.min(linePoints.length - 1, Math.floor((linePoints.length - 1) * progress));
         riderPos = linePoints[pointIdx];
       }
@@ -184,11 +226,15 @@ function LiveRouteMap({ order }) {
       L.marker(riderPos, { icon: createPinIcon('🛵', '#ea580c', true) })
         .addTo(map)
         .bindPopup(
-          `<strong>${order.delivery?.carrier || 'Mithi Courier'}</strong><br/>` +
-          `${order.status === 'out_for_delivery' ? 'Arriving soon' : order.status === 'shipped' ? 'In transit' : 'Preparing at seller'}`
+          `<strong>${order.delivery?.carrier || 'Assigned Courier'}</strong><br/>` +
+          `${normalizedStatus === 'out_for_delivery' ? 'Arriving soon' : normalizedStatus === 'shipped' ? 'In transit' : 'Preparing at seller'}`
         );
 
-      map.fitBounds(routeLine.getBounds(), { padding: [36, 36] });
+      try {
+        map.fitBounds(routeLine.getBounds(), { padding: [36, 36] });
+      } catch {
+        map.setView(riderPos, 13);
+      }
     }
 
     renderLeafletMap();
@@ -200,7 +246,7 @@ function LiveRouteMap({ order }) {
         mapInstanceRef.current = null;
       }
     };
-  }, [originQuery, destQuery, order.status, order.delivery?.lat, order.delivery?.lng]);
+  }, [originQuery, destQuery, normalizedStatus, order.delivery?.lat, order.delivery?.lng, order.delivery?.carrier]);
 
   return (
     <div style={{ marginBottom: 16, borderRadius: 12, overflow: 'hidden', border: '1px solid #f0eade', background: '#fbf9f4' }}>
@@ -212,9 +258,9 @@ function LiveRouteMap({ order }) {
         <span style={{ color: 'var(--orange-d)', fontWeight: 700 }}>
           {liveCoords
             ? '● Live GPS Rider Pin'
-            : order.status === 'out_for_delivery'
+            : normalizedStatus === 'out_for_delivery'
               ? 'Rider nearby — arriving soon'
-              : order.status === 'shipped'
+              : normalizedStatus === 'shipped'
                 ? 'In transit along route'
                 : 'Seller preparing parcel'}
         </span>
@@ -240,37 +286,43 @@ export default function DeliveryStatusPage() {
   const [loading, setLoading] = useState(true);
   const [authRequired, setAuthRequired] = useState(false);
   const [error, setError] = useState('');
-  const [toast, setToast] = useState({ message: '', type: 'info' });
   const [cancelOpenId, setCancelOpenId] = useState(null);
   const [cancellingId, setCancellingId] = useState(null);
   const [confirmingId, setConfirmingId] = useState(null);
+  const [refundOpenId, setRefundOpenId] = useState(null);
+  const [refundReason, setRefundReason] = useState('');
+  const [refundFile, setRefundFile] = useState(null);
+  const [refundPreviewUrl, setRefundPreviewUrl] = useState('');
+  const [requestingRefundId, setRequestingRefundId] = useState(null);
   const [statusFilter, setStatusFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [openMapIds, setOpenMapIds] = useState({});
   const prevStatusRef = useRef({});
+
+  useEffect(() => {
+    if (!refundFile) {
+      setRefundPreviewUrl('');
+      return undefined;
+    }
+    const objectUrl = URL.createObjectURL(refundFile);
+    setRefundPreviewUrl(objectUrl);
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [refundFile]);
+
+  function resetRefundForm() {
+    setRefundOpenId(null);
+    setRefundReason('');
+    setRefundFile(null);
+    setRefundPreviewUrl('');
+  }
 
   function loadOrders(isBackground = false) {
     return deliveryApi.list()
       .then(res => {
         const list = res.data || [];
 
-        if (isBackground) {
-          for (const ord of list) {
-            const prev = prevStatusRef.current[ord.order_no];
-            if (prev && prev !== ord.status) {
-              if (ord.status === 'out_for_delivery') {
-                setToast({ message: `Rider is arriving soon with order ${ord.order_no}!`, type: 'info' });
-              } else if (ord.status === 'delivered') {
-                setToast({ message: `Order ${ord.order_no} has been delivered!`, type: 'success' });
-              } else {
-                setToast({ message: `Order ${ord.order_no} updated to ${ord.status.replace(/_/g, ' ')}.`, type: 'info' });
-              }
-            }
-          }
-        }
-
         const nextStatuses = {};
-        for (const ord of list) nextStatuses[ord.order_no] = ord.status;
+        for (const ord of list) nextStatuses[ord.order_no] = normalizeCustomerStatus(ord.status);
         prevStatusRef.current = nextStatuses;
 
         setOrders(list);
@@ -299,10 +351,8 @@ export default function DeliveryStatusPage() {
       await deliveryApi.cancel(order.order_no);
       await loadOrders();
       setCancelOpenId(null);
-      setToast({ message: 'Order cancelled. Any amount paid will be refunded.', type: 'success' });
     } catch (err) {
       if (err.status === 401) setAuthRequired(true);
-      else setToast({ message: err.message, type: 'error' });
     } finally {
       setCancellingId(null);
     }
@@ -311,48 +361,96 @@ export default function DeliveryStatusPage() {
   async function handleConfirmReceived(order) {
     setConfirmingId(order.id);
     try {
-      const res = await fetch('/backend-php/delivery_status.php', {
+      const token = readAuthToken();
+      const headers = { 'Content-Type': 'application/json' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const res = await fetch('/api/delivery_status.php', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         credentials: 'include',
-        body: JSON.stringify({ action: 'confirm_received', order_no: order.order_no }),
+        body: JSON.stringify({
+          action: 'confirm_received',
+          order_no: order.order_no,
+          ...(token ? { auth_token: token } : {}),
+        }),
       });
-      const json = await res.json();
+      const json = await parseJsonSafely(res);
       if (!res.ok || !json.success) {
         throw new Error(json.message || 'Could not confirm order receipt.');
       }
       await loadOrders();
-      setToast({ message: json.message || 'Order marked as delivered!', type: 'success' });
-    } catch (err) {
-      setToast({ message: err.message, type: 'error' });
+    } catch {
+      // handled silently
     } finally {
       setConfirmingId(null);
     }
   }
 
-  function handleCopy(text, label) {
-    if (!text) return;
-    navigator.clipboard?.writeText(text)
-      .then(() => setToast({ message: `${label} (${text}) copied!`, type: 'success' }))
-      .catch(() => {});
+  async function handleRequestRefund(order) {
+    const cleanReason = refundReason.trim();
+    if (!cleanReason) {
+      return;
+    }
+
+    setRequestingRefundId(order.id);
+    try {
+      const token = readAuthToken();
+      const headers = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+
+      const formData = new FormData();
+      formData.append('action', 'request_refund');
+      formData.append('order_no', order.order_no);
+      formData.append('reason', cleanReason);
+      if (token) formData.append('auth_token', token);
+      if (refundFile) formData.append('image', refundFile);
+
+      const res = await fetch('/api/delivery_status.php', {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        body: formData,
+      });
+      const json = await parseJsonSafely(res);
+      if (!res.ok || !json.success) {
+        if (res.status === 401) {
+          setAuthRequired(true);
+          return;
+        }
+        throw new Error(json.message || 'Could not submit refund request.');
+      }
+      await loadOrders();
+      resetRefundForm();
+    } catch {
+      // handled silently
+    } finally {
+      setRequestingRefundId(null);
+    }
   }
 
-  const currentIndex = status => {
-    if (status === 'delivered') return 4;
-    if (status === 'cancelled') return -1;
-    const i = STEPS.findIndex(s => s.key === status);
+  function handleCopy(text) {
+    if (!text) return;
+    navigator.clipboard?.writeText(text).catch(() => {});
+  }
+
+  const currentIndex = normStatus => {
+    if (normStatus === 'delivered') return 4;
+    if (normStatus === 'cancelled') return -1;
+    const i = STEPS.findIndex(s => s.key === normStatus);
     return i === -1 ? 0 : i;
   };
 
-  const activeCount = orders.filter(o => !['delivered', 'cancelled'].includes(o.status)).length;
-  const deliveredCount = orders.filter(o => o.status === 'delivered').length;
-  const cancelledCount = orders.filter(o => o.status === 'cancelled').length;
+  const activeCount = orders.filter(o => !['delivered', 'cancelled'].includes(normalizeCustomerStatus(o.status))).length;
+  const deliveredCount = orders.filter(o => normalizeCustomerStatus(o.status) === 'delivered').length;
+  const cancelledCount = orders.filter(o => normalizeCustomerStatus(o.status) === 'cancelled').length;
 
   const q = searchQuery.trim().toLowerCase();
   const visibleOrders = orders.filter(order => {
-    if (statusFilter === 'active' && ['delivered', 'cancelled'].includes(order.status)) return false;
-    if (statusFilter === 'delivered' && order.status !== 'delivered') return false;
-    if (statusFilter === 'cancelled' && order.status !== 'cancelled') return false;
+    const normStatus = normalizeCustomerStatus(order.status);
+    if (statusFilter === 'active' && ['delivered', 'cancelled'].includes(normStatus)) return false;
+    if (statusFilter === 'delivered' && normStatus !== 'delivered') return false;
+    if (statusFilter === 'cancelled' && normStatus !== 'cancelled') return false;
 
     if (!q) return true;
     const matchOrderNo = order.order_no?.toLowerCase().includes(q);
@@ -364,7 +462,6 @@ export default function DeliveryStatusPage() {
   return (
     <>
       <Navbar />
-      <Toast message={toast.message} type={toast.type} onClose={() => setToast({ message: '', type: 'info' })} />
       <main className="delivery-page">
         <nav aria-label="Breadcrumb" style={{ fontSize: 13, color: 'var(--muted)', marginBottom: 14 }}>
           <Link to="/" style={{ color: 'var(--slate)', textDecoration: 'none' }}>Home</Link>
@@ -452,10 +549,15 @@ export default function DeliveryStatusPage() {
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           {visibleOrders.map(order => {
-            const idx = currentIndex(order.status);
-            const cancelled = order.status === 'cancelled';
+            const normStatus = normalizeCustomerStatus(order.status);
+            const idx = currentIndex(normStatus);
+            const cancelled = normStatus === 'cancelled';
             const mapOpen = !!openMapIds[order.id];
-            const canTrackMap = TRACKABLE.includes(order.status);
+            const canTrackMap = TRACKABLE.includes(normStatus);
+            const rawLower = String(order.status || '').toLowerCase();
+            const badgeLabel = cancelled
+              ? (['not_approved', 'rejected'].includes(rawLower) ? 'Not Approved' : 'Cancelled')
+              : STEPS[idx]?.label || order.status;
 
             return (
               <div
@@ -475,7 +577,7 @@ export default function DeliveryStatusPage() {
                       </span>
                       <button
                         type="button"
-                        onClick={() => handleCopy(order.order_no, 'Order number')}
+                        onClick={() => handleCopy(order.order_no)}
                         style={{
                           fontSize: 11,
                           fontWeight: 700,
@@ -521,11 +623,11 @@ export default function DeliveryStatusPage() {
                         borderRadius: 999,
                         fontSize: 12,
                         fontWeight: 700,
-                        background: cancelled ? '#fde8e8' : order.status === 'delivered' ? '#e6f6ec' : 'var(--orange-l)',
-                        color: cancelled ? '#c23b3b' : order.status === 'delivered' ? '#2f8a68' : 'var(--orange-d)',
+                        background: cancelled ? '#fde8e8' : normStatus === 'delivered' ? '#e6f6ec' : 'var(--orange-l)',
+                        color: cancelled ? '#c23b3b' : normStatus === 'delivered' ? '#2f8a68' : 'var(--orange-d)',
                       }}
                     >
-                      {cancelled ? 'Cancelled' : STEPS[idx]?.label || order.status}
+                      {badgeLabel}
                     </span>
                   </div>
                 </div>
@@ -564,7 +666,7 @@ export default function DeliveryStatusPage() {
                       {order.delivery?.tracking_no && (
                         <button
                           type="button"
-                          onClick={() => handleCopy(order.delivery.tracking_no, 'Tracking number')}
+                          onClick={() => handleCopy(order.delivery.tracking_no)}
                           style={{
                             fontSize: 10.5,
                             fontWeight: 700,
@@ -624,7 +726,7 @@ export default function DeliveryStatusPage() {
                           </div>
                           <div style={{ fontSize: 11, color: 'var(--muted)' }}>
                             {variantText ? `${variantText} · ` : ''}{it.store_name || 'Mithi Seller'}
-                            {order.status === 'delivered' && it.product_id > 0 && (
+                            {normStatus === 'delivered' && it.product_id > 0 && (
                               <>
                                 {' · '}
                                 <Link to={`/product/${it.product_id}`} style={{ color: 'var(--orange-d)', fontWeight: 600 }}>
@@ -662,7 +764,7 @@ export default function DeliveryStatusPage() {
                   </div>
                 )}
 
-                {order.status === 'out_for_delivery' && (
+                {normStatus === 'out_for_delivery' && (
                   <div style={{ marginTop: 16, display: 'flex', justifyContent: 'flex-end' }}>
                     <button
                       type="button"
@@ -684,7 +786,125 @@ export default function DeliveryStatusPage() {
                   </div>
                 )}
 
-                {CANCELABLE.includes(order.status) && (
+                {normStatus === 'delivered' && (
+                  <div style={{ marginTop: 16 }}>
+                    {refundOpenId === order.id ? (
+                      <div style={{ background: '#fbf9f4', border: '1px solid #f0eade', borderRadius: 12, padding: 14 }}>
+                        <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--slate-d)', marginBottom: 8 }}>
+                          Request a refund ({peso(order.total)})
+                        </div>
+                        <input
+                          type="text"
+                          value={refundReason}
+                          onChange={e => setRefundReason(e.target.value)}
+                          placeholder="Reason for refund (e.g., damaged item, wrong variation)…"
+                          maxLength={500}
+                          className="custom-input"
+                          style={{ width: '100%', fontSize: 13, padding: '8px 12px', marginBottom: 10 }}
+                        />
+
+                        <div style={{ marginBottom: 10 }}>
+                          <label style={{ display: 'block', fontSize: 12, fontWeight: 600, color: 'var(--slate-d)', marginBottom: 6 }}>
+                            Attach photo proof (optional, max 5 MB)
+                          </label>
+                          <input
+                            type="file"
+                            accept="image/jpeg,image/png,image/webp,image/gif"
+                            onChange={e => setRefundFile(e.target.files?.[0] || null)}
+                            style={{ fontSize: 12.5, color: 'var(--slate-d)' }}
+                          />
+                          {refundPreviewUrl && (
+                            <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 10 }}>
+                              <img
+                                src={refundPreviewUrl}
+                                alt="Refund proof preview"
+                                style={{ width: 64, height: 64, objectFit: 'cover', borderRadius: 8, border: '1px solid #e2d5be' }}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setRefundFile(null)}
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  padding: '4px 10px',
+                                  borderRadius: 999,
+                                  border: '1px solid #e2d5be',
+                                  background: '#fff',
+                                  color: 'var(--slate)',
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                Remove photo
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            disabled={requestingRefundId === order.id}
+                            onClick={() => handleRequestRefund(order)}
+                            style={{
+                              background: 'var(--orange)',
+                              color: '#fff',
+                              border: 0,
+                              fontWeight: 700,
+                              fontSize: 13,
+                              padding: '8px 18px',
+                              borderRadius: 999,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {requestingRefundId === order.id ? 'Submitting…' : 'Submit Refund Request'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={resetRefundForm}
+                            style={{
+                              padding: '8px 18px',
+                              background: '#f0eade',
+                              border: 0,
+                              borderRadius: 999,
+                              fontSize: 13,
+                              fontWeight: 600,
+                              color: 'var(--slate)',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRefundOpenId(order.id);
+                            setRefundReason('');
+                            setRefundFile(null);
+                            setRefundPreviewUrl('');
+                          }}
+                          style={{
+                            background: '#fff',
+                            border: '1px solid var(--orange)',
+                            color: 'var(--orange-d)',
+                            fontWeight: 700,
+                            fontSize: 13,
+                            padding: '8px 18px',
+                            borderRadius: 999,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Request Refund
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {CANCELABLE.includes(rawLower) && (
                   <div style={{ marginTop: 16 }}>
                     {cancelOpenId === order.id ? (
                       <div style={{ background: '#fbf9f4', border: '1px solid #f0eade', borderRadius: 12, padding: 14 }}>
@@ -737,7 +957,6 @@ export default function DeliveryStatusPage() {
           })}
         </div>
       </main>
-      <Footer />
     </>
   );
 }

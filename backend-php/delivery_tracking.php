@@ -4,6 +4,14 @@ declare(strict_types=1);
 require_once __DIR__ . '/database.php';
 require_once __DIR__ . '/Auth.php';
 
+$sellerNotifServicePath = __DIR__ . '/Seller/Seller_Notificationservices.php';
+if (!is_file($sellerNotifServicePath)) {
+    $sellerNotifServicePath = __DIR__ . '/../Seller/Seller_Notificationservices.php';
+}
+if (is_file($sellerNotifServicePath)) {
+    require_once $sellerNotifServicePath;
+}
+
 function deliveryRespond(int $status, array $body): never
 {
     http_response_code($status);
@@ -19,8 +27,83 @@ function nextDeliveryId(PDO $pdo, string $table): int
     return (int) ($stmt ? $stmt->fetchColumn() : 1);
 }
 
+function saveRefundEvidenceImage(array $file): ?string
+{
+    if (($file['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
+        return null;
+    }
+    if (($file['error'] ?? UPLOAD_ERR_OK) !== UPLOAD_ERR_OK) {
+        error_log('[refund_upload] Upload error code: ' . (string) ($file['error'] ?? 'unknown'));
+        deliveryRespond(400, ['success' => false, 'message' => 'Failed to upload refund image.', 'data' => []]);
+    }
+
+    $maxBytes = 5 * 1024 * 1024; // 5 MB
+    $size = (int) ($file['size'] ?? 0);
+    if ($size <= 0 || $size > $maxBytes) {
+        deliveryRespond(422, ['success' => false, 'message' => 'Refund image must be 5 MB or smaller.', 'data' => []]);
+    }
+
+    $tmpName = (string) ($file['tmp_name'] ?? '');
+    if ($tmpName === '' || !is_uploaded_file($tmpName)) {
+        deliveryRespond(400, ['success' => false, 'message' => 'Invalid uploaded file.', 'data' => []]);
+    }
+
+    $finfo = new finfo(FILEINFO_MIME_TYPE);
+    $mime = (string) $finfo->file($tmpName);
+    $allowedMimes = [
+        'image/jpeg' => 'jpg',
+        'image/png'  => 'png',
+        'image/webp' => 'webp',
+        'image/gif'  => 'gif',
+    ];
+    if (!isset($allowedMimes[$mime])) {
+        deliveryRespond(422, ['success' => false, 'message' => 'Only JPG, PNG, WebP, or GIF images are allowed.', 'data' => []]);
+    }
+
+    $uploadDir = __DIR__ . '/../uploads/refunds';
+    if (!is_dir($uploadDir) && !mkdir($uploadDir, 0775, true) && !is_dir($uploadDir)) {
+        error_log('[refund_upload] Could not create directory: ' . $uploadDir);
+        deliveryRespond(500, ['success' => false, 'message' => 'Could not create refund upload folder.', 'data' => []]);
+    }
+
+    $fileName = 'refund_' . bin2hex(random_bytes(10)) . '.' . $allowedMimes[$mime];
+    $destPath = $uploadDir . '/' . $fileName;
+    if (!move_uploaded_file($tmpName, $destPath)) {
+        error_log('[refund_upload] move_uploaded_file failed to: ' . $destPath);
+        deliveryRespond(500, ['success' => false, 'message' => 'Could not save refund image.', 'data' => []]);
+    }
+
+    return '/uploads/refunds/' . $fileName;
+}
+
 try {
-    (new SessionManager())->start();
+    $sessions = new SessionManager();
+    $sessions->start();
+
+    $rawInput = file_get_contents('php://input');
+    $contentType = strtolower((string) ($_SERVER['CONTENT_TYPE'] ?? ''));
+    $isMultipart = str_contains($contentType, 'multipart/form-data');
+
+    if ($isMultipart) {
+        $input = $_POST;
+    } else {
+        $input = json_decode($rawInput ?: '', true);
+        if (!is_array($input)) {
+            $input = $_POST;
+        }
+    }
+
+    if (empty($_SESSION['user_id'])) {
+        $fallbackToken = $input['auth_token']
+            ?? $input['token']
+            ?? ($_GET['auth_token'] ?? $_GET['token'] ?? null);
+        $tokenUser = $sessions->verifyTokenString(is_string($fallbackToken) ? $fallbackToken : null);
+        if ($tokenUser !== null) {
+            $_SESSION['user_id'] = $tokenUser['user_id'];
+            $_SESSION['user_role'] = $tokenUser['user_role'];
+        }
+    }
+
     $userId = filter_var($_SESSION['user_id'] ?? null, FILTER_VALIDATE_INT);
     if ($userId === false || $userId === null || $userId <= 0) {
         deliveryRespond(401, ['success' => false, 'message' => 'Please log in first.', 'data' => []]);
@@ -29,12 +112,15 @@ try {
     $pdo = Database::connect();
 
     if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
-        $input = json_decode(file_get_contents('php://input'), true);
-        if (!is_array($input)) {
+        if (
+            !$isMultipart
+            && !is_array($input)
+            && ($rawInput !== '' && json_decode($rawInput, true) === null && empty($_POST))
+        ) {
             deliveryRespond(400, ['success' => false, 'message' => 'Malformed JSON request.', 'data' => []]);
         }
         $action = is_string($input['action'] ?? null) ? trim($input['action']) : '';
-        if (!in_array($action, ['cancel', 'confirm_received'], true)) {
+        if (!in_array($action, ['cancel', 'confirm_received', 'request_refund'], true)) {
             deliveryRespond(400, ['success' => false, 'message' => 'Unsupported delivery action.', 'data' => []]);
         }
         $orderNo = is_string($input['order_no'] ?? null) ? trim($input['order_no']) : '';
@@ -42,8 +128,147 @@ try {
             deliveryRespond(422, ['success' => false, 'message' => 'Choose an order first.', 'data' => []]);
         }
 
-        if ($action === 'cancel') {
-            Database::ensureFinancialTables($pdo);
+        if ($action === 'request_refund') {
+            $reason = is_string($input['reason'] ?? null) ? trim($input['reason']) : '';
+            if ($reason === '' || mb_strlen($reason) > 500) {
+                deliveryRespond(422, ['success' => false, 'message' => 'Enter a reason (up to 500 characters).', 'data' => []]);
+            }
+
+            $evidencePath = null;
+            if (isset($_FILES['image']) && is_array($_FILES['image'])) {
+                $evidencePath = saveRefundEvidenceImage($_FILES['image']);
+            }
+
+            try {
+                $pdo->beginTransaction();
+
+                $find = $pdo->prepare(
+                    'SELECT id, order_no, status, total FROM orders WHERE order_no = :order_no AND user_id = :user_id LIMIT 1 FOR UPDATE'
+                );
+                $find->execute(['order_no' => $orderNo, 'user_id' => (int) $userId]);
+                $order = $find->fetch();
+                if (!$order) {
+                    $pdo->rollBack();
+                    deliveryRespond(404, ['success' => false, 'message' => 'Order not found.', 'data' => []]);
+                }
+                if (strtolower((string) ($order['status'] ?? '')) !== 'delivered') {
+                    $pdo->rollBack();
+                    deliveryRespond(409, ['success' => false, 'message' => 'Refunds can only be requested after delivery.', 'data' => []]);
+                }
+
+                $orderId = (int) $order['id'];
+                $existing = $pdo->prepare(
+                    "SELECT id, status FROM refund_requests
+                     WHERE order_id = :order_id AND status IN ('pending', 'approved', 'completed')
+                     LIMIT 1"
+                );
+                $existing->execute(['order_id' => $orderId]);
+                if ($existing->fetch()) {
+                    $pdo->rollBack();
+                    deliveryRespond(409, ['success' => false, 'message' => 'A refund request already exists for this order.', 'data' => []]);
+                }
+
+                $payStmt = $pdo->prepare('SELECT id FROM payments WHERE order_id = :order_id ORDER BY id DESC LIMIT 1');
+                $payStmt->execute(['order_id' => $orderId]);
+                $paymentId = (int) ($payStmt->fetchColumn() ?: 0);
+
+                $storeStmt = $pdo->prepare("
+                    SELECT DISTINCT s.owner_id
+                    FROM order_items oi
+                    INNER JOIN products p ON p.id = oi.product_id
+                    INNER JOIN stores s ON s.id = p.store_id
+                    WHERE oi.order_id = :order_id
+                    LIMIT 1
+                ");
+                $storeStmt->execute(['order_id' => $orderId]);
+                $sellerOwnerId = (int) ($storeStmt->fetchColumn() ?: 0);
+
+                $reqId = nextDeliveryId($pdo, 'refund_requests');
+                $refundCols = $pdo->query('SHOW COLUMNS FROM refund_requests')->fetchAll(PDO::FETCH_COLUMN);
+                $hasEvidenceCol = $evidencePath !== null && in_array('evidence_image', $refundCols, true);
+
+                if ($hasEvidenceCol) {
+                    $pdo->prepare("
+                        INSERT INTO refund_requests
+                            (id, payment_id, order_id, user_id, amount, reason, evidence_image, status, requested_at)
+                        VALUES
+                            (:id, :payment_id, :order_id, :user_id, :amount, :reason, :evidence_image, 'pending', NOW())
+                    ")->execute([
+                        'id'             => $reqId,
+                        'payment_id'     => $paymentId,
+                        'order_id'       => $orderId,
+                        'user_id'        => (int) $userId,
+                        'amount'         => (float) $order['total'],
+                        'reason'         => $reason,
+                        'evidence_image' => $evidencePath,
+                    ]);
+                } else {
+                    $pdo->prepare("
+                        INSERT INTO refund_requests
+                            (id, payment_id, order_id, user_id, amount, reason, status, requested_at)
+                        VALUES
+                            (:id, :payment_id, :order_id, :user_id, :amount, :reason, 'pending', NOW())
+                    ")->execute([
+                        'id'         => $reqId,
+                        'payment_id' => $paymentId,
+                        'order_id'   => $orderId,
+                        'user_id'    => (int) $userId,
+                        'amount'     => (float) $order['total'],
+                        'reason'     => $reason,
+                    ]);
+                }
+
+                $historyNote = 'Customer requested refund: ' . $reason . ($evidencePath ? " [Photo: {$evidencePath}]" : '');
+                $historyId = nextDeliveryId($pdo, 'order_status_history');
+                $pdo->prepare("
+                    INSERT INTO order_status_history (id, order_id, status, note)
+                    VALUES (:id, :order_id, 'refund_requested', :note)
+                ")->execute([
+                    'id'       => $historyId,
+                    'order_id' => $orderId,
+                    'note'     => $historyNote,
+                ]);
+
+                if ($sellerOwnerId > 0 && class_exists('\App\SellerNotifications\SellerNotificationService')) {
+                    $notifContent = 'Customer requested ₱' . number_format((float) $order['total'], 2)
+                        . ' refund for order ' . $order['order_no']
+                        . '. Reason: ' . $reason
+                        . ($evidencePath ? ' | Evidence: ' . $evidencePath : '');
+                    $notifService = new \App\SellerNotifications\SellerNotificationService($pdo);
+                    $notifService->createNotification(
+                        $sellerOwnerId,
+                        'refund_request',
+                        $notifContent,
+                        (string) $order['order_no']
+                    );
+                } else {
+                    error_log("[refund_request] Skipped SellerNotificationService for order {$orderNo}: sellerOwnerId={$sellerOwnerId}, class_exists=" . (class_exists('\App\SellerNotifications\SellerNotificationService') ? '1' : '0'));
+                }
+
+                $pdo->commit();
+                error_log("[refund_request] Created refund_request #{$reqId} for order {$orderNo} (user #{$userId}, amount={$order['total']})");
+            } catch (Throwable $error) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                error_log("[refund_request] Failed for order {$orderNo} (user #{$userId}): " . $error->getMessage());
+                deliveryRespond(500, [
+                    'success' => false,
+                    'message' => 'Could not submit refund request right now.',
+                    'data'    => [],
+                ]);
+            }
+
+            deliveryRespond(200, [
+                'success' => true,
+                'message' => 'Refund request sent to seller for approval.',
+                'data'    => [
+                    'refund_request_id' => $reqId,
+                    'order_no'          => $orderNo,
+                    'status'            => 'pending',
+                    'evidence_image'    => $evidencePath,
+                ],
+            ]);
         }
 
         if ($action === 'confirm_received') {
@@ -69,29 +294,11 @@ try {
 
                 $orderId = (int) $order['id'];
                 $historyId = nextDeliveryId($pdo, 'order_status_history');
-                $pdo->prepare("
-                    UPDATE orders
-                    SET status = 'delivered',
-                        payment_status = CASE
-                            WHEN EXISTS (
-                                SELECT 1 FROM payments
-                                WHERE order_id = :payment_order_id
-                                  AND method = 'cod'
-                                  AND status = 'pending'
-                            ) THEN 'paid'
-                            ELSE payment_status
-                        END,
-                        updated_at = NOW()
-                    WHERE id = :order_id
-                ")
-                    ->execute(['payment_order_id' => $orderId, 'order_id' => $orderId]);
+                $pdo->prepare("UPDATE orders SET status = 'delivered', payment_status = 'paid', updated_at = NOW() WHERE id = :id")
+                    ->execute(['id' => $orderId]);
                 $pdo->prepare("UPDATE deliveries SET status = 'delivered', delivered_at = COALESCE(delivered_at, NOW()) WHERE order_id = :id")
                     ->execute(['id' => $orderId]);
-                $pdo->prepare("
-                    UPDATE payments
-                    SET status = 'paid', paid_at = COALESCE(paid_at, NOW())
-                    WHERE order_id = :id AND status = 'pending' AND method = 'cod'
-                ")
+                $pdo->prepare("UPDATE payments SET status = 'paid', paid_at = COALESCE(paid_at, NOW()) WHERE order_id = :id AND status = 'pending'")
                     ->execute(['id' => $orderId]);
                 $pdo->prepare("INSERT INTO order_status_history (id, order_id, status, note) VALUES (:id, :order_id, 'delivered', 'Confirmed received by customer')")
                     ->execute(['id' => $historyId, 'order_id' => $orderId]);
@@ -122,11 +329,12 @@ try {
                 $pdo->rollBack();
                 deliveryRespond(404, ['success' => false, 'message' => 'Order not found.', 'data' => []]);
             }
-            if ($order['status'] === 'cancelled') {
+            $currentOrderStatus = strtolower((string) ($order['status'] ?? ''));
+            if ($currentOrderStatus === 'cancelled' || $currentOrderStatus === 'canceled') {
                 $pdo->rollBack();
                 deliveryRespond(409, ['success' => false, 'message' => 'This order is already cancelled.', 'data' => []]);
             }
-            if (!in_array($order['status'], ['pending', 'to_ship'], true)) {
+            if (!in_array($currentOrderStatus, ['pending', 'processing', 'to_ship', 'approved'], true)) {
                 $pdo->rollBack();
                 deliveryRespond(409, [
                     'success' => false,
@@ -152,50 +360,29 @@ try {
                 ]);
             }
 
-            $historyId = nextDeliveryId($pdo, 'order_status_history');
-            $pdo->prepare("
-                UPDATE orders
-                SET status = 'cancelled',
-                    payment_status = CASE WHEN payment_status = 'pending' THEN 'cancelled' ELSE payment_status END,
-                    updated_at = NOW()
-                WHERE id = :id
-            ")
-                ->execute(['id' => $orderId]);
-            $pdo->prepare("
-                UPDATE payments
-                SET status = 'cancelled',
-                    failure_reason = COALESCE(failure_reason, 'Order cancelled before payment verification.')
-                WHERE order_id = :order_id AND status = 'pending'
-            ")->execute(['order_id' => $orderId]);
-            $paidPayments = $pdo->prepare("
-                SELECT id, amount
-                FROM payments
-                WHERE order_id = :order_id AND status = 'paid'
-                FOR UPDATE
-            ");
-            $paidPayments->execute(['order_id' => $orderId]);
-            foreach ($paidPayments->fetchAll() as $payment) {
-                $reservedRefunds = $pdo->prepare("
-                    SELECT COALESCE(SUM(amount), 0)
-                    FROM refund_requests
-                    WHERE payment_id = :payment_id
-                      AND status IN ('pending', 'approved', 'completed')
-                ");
-                $reservedRefunds->execute(['payment_id' => (int) $payment['id']]);
-                $remaining = round((float) $payment['amount'] - (float) $reservedRefunds->fetchColumn(), 2);
-                if ($remaining <= 0) {
-                    continue;
+            $delStmt = $pdo->prepare('SELECT id, status FROM deliveries WHERE order_id = :order_id LIMIT 1');
+            $delStmt->execute(['order_id' => $orderId]);
+            $delivery = $delStmt->fetch();
+            if ($delivery) {
+                if (strtolower((string) $delivery['status']) === 'preparing') {
+                    $pdo->prepare('DELETE FROM deliveries WHERE id = :id')
+                        ->execute(['id' => (int) $delivery['id']]);
+                } else {
+                    $pdo->prepare("UPDATE deliveries SET status = 'cancelled' WHERE id = :id")
+                        ->execute(['id' => (int) $delivery['id']]);
                 }
-                $pdo->prepare("
-                    INSERT INTO refund_requests (payment_id, order_id, user_id, amount, reason)
-                    VALUES (:payment_id, :order_id, :user_id, :amount, 'Order cancelled before shipment')
-                ")->execute([
-                    'payment_id' => (int) $payment['id'],
-                    'order_id' => $orderId,
-                    'user_id' => (int) $userId,
-                    'amount' => number_format($remaining, 2, '.', ''),
-                ]);
             }
+
+            $historyId = nextDeliveryId($pdo, 'order_status_history');
+            $pdo->prepare(
+                "UPDATE orders
+                 SET status = 'cancelled',
+                     payment_status = CASE WHEN payment_status = 'paid' THEN 'refunded' ELSE payment_status END,
+                     updated_at = NOW()
+                 WHERE id = :id"
+            )->execute(['id' => $orderId]);
+            $pdo->prepare("UPDATE payments SET status = 'refunded' WHERE order_id = :id AND status = 'paid'")
+                ->execute(['id' => $orderId]);
             $pdo->prepare(
                 "INSERT INTO order_status_history (id, order_id, status, note) VALUES (:id, :order_id, 'cancelled', 'Cancelled by customer')"
             )->execute(['id' => $historyId, 'order_id' => $orderId]);
@@ -210,7 +397,7 @@ try {
 
         deliveryRespond(200, [
             'success' => true,
-            'message' => 'Order cancelled. Any refund will be reviewed by the admin team.',
+            'message' => 'Order cancelled. Any amount paid will be refunded.',
             'data' => ['order_no' => $orderNo, 'status' => 'cancelled'],
         ]);
     }

@@ -1,5 +1,12 @@
 -- Additive migration for the payment and finance module (mithi_v2 schema).
 -- Existing payment methods, statuses, records and references are retained.
+-- Requires the existing users, orders and payments tables from a compatible
+-- mithi_v2 database. Back up the target and resolve duplicate references first.
+-- This file defines module schema only; it does not copy accounts, products,
+-- orders, payment history, or the local test database. Seller finance reports
+-- are calculated from existing order, payment and refund records in the app.
+-- The wallet attempts table below supports simulated local payments only;
+-- creating it does not enable demo mode or connect a real payment provider.
 ALTER TABLE payments
   MODIFY method ENUM('gcash','cod','card','maya','bank') NOT NULL,
   MODIFY status ENUM('pending','paid','failed','refunded','cancelled') NOT NULL DEFAULT 'pending';
@@ -46,6 +53,24 @@ CREATE TABLE IF NOT EXISTS payment_verifications (
     ON UPDATE CASCADE ON DELETE RESTRICT,
   CONSTRAINT fk_payment_verifications_user FOREIGN KEY (verifier_id) REFERENCES users(id)
     ON UPDATE CASCADE ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Local simulated GCash/Maya attempt tracking. Also available as the separate
+-- gcash_demo_migration.sql for databases that already applied this migration.
+CREATE TABLE IF NOT EXISTS gcash_demo_attempts (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    order_id BIGINT UNSIGNED NOT NULL,
+    payment_id BIGINT UNSIGNED NOT NULL,
+    user_id BIGINT UNSIGNED NOT NULL,
+    reference_no VARCHAR(80) NOT NULL,
+    status ENUM('pending','paid','failed') NOT NULL DEFAULT 'pending',
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    resolved_at DATETIME NULL,
+    UNIQUE KEY uq_gcash_demo_reference (reference_no),
+    KEY idx_gcash_demo_order (order_id, id),
+    CONSTRAINT fk_gcash_demo_order FOREIGN KEY (order_id) REFERENCES orders(id),
+    CONSTRAINT fk_gcash_demo_payment FOREIGN KEY (payment_id) REFERENCES payments(id),
+    CONSTRAINT fk_gcash_demo_user FOREIGN KEY (user_id) REFERENCES users(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS refund_requests (

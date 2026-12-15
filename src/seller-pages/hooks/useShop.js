@@ -89,9 +89,9 @@ export function useShop({ onSuccess }) {
     return e;
   }, []);
 
-  const render = useCallback((force = false) => {
+  const render = useCallback(() => {
     const v = values();
-    const errs = submitted || force ? validate(v) : {};
+    const errs = submitted ? validate(v) : {};
     const count = Object.keys(errs).length;
     const form = formRef.current;
     if (form) formsApplyErrors(form, errs);
@@ -158,7 +158,7 @@ export function useShop({ onSuccess }) {
     (e) => {
       e.preventDefault();
       setSubmitted(true);
-      const errs = render(true);
+      const errs = render();
       if (Object.keys(errs).length === 0) {
         if (onSuccess) onSuccess();
         return;

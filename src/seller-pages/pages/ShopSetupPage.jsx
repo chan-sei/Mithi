@@ -10,14 +10,14 @@ import {
   showBanner,
   focusBanner,
 } from "../hooks/useForms";
+import { isPhMobile, isZip } from "../hooks/sellerData";
 import {
-  REGIONS,
-  getProvinces,
-  getCities,
-  getCity,
-  isPhMobile,
-  isZip,
-} from "../hooks/sellerData";
+  fetchPsgcRegions,
+  fetchPsgcProvinces,
+  fetchPsgcCitiesMunicipalities,
+  fetchPsgcBarangays,
+  findByName,
+} from "../hooks/psgcLocations";
 
 const FIELD_IDS = [
   "shopName",
@@ -31,6 +31,12 @@ const FIELD_IDS = [
   "postal",
   "address",
 ];
+
+function setSelectPlaceholder(selectEl, text) {
+  if (!selectEl) return;
+  fillSelect(selectEl, [], text);
+  selectEl.value = "";
+}
 
 export default function ShopSetupPage() {
   const navigate = useNavigate();
@@ -47,6 +53,13 @@ export default function ShopSetupPage() {
 
   useEffect(() => {
     let cancelled = false;
+    let locationSeq = 0;
+
+    let regionsList = [];
+    let provincesList = [];
+    let citiesList = [];
+    let barangaysList = [];
+
     authApi
       .profile()
       .then((response) => {
@@ -79,30 +92,126 @@ export default function ShopSetupPage() {
       return v;
     };
 
-    const syncLocation = () => {
+    const setPostalField = (cityObj) => {
+      if (!postal) return;
+      if (!cityObj) {
+        postal.value = "";
+        postal.disabled = true;
+        return;
+      }
+      postal.disabled = false;
+      const zip = String(cityObj.postal || "").trim();
+      if (/^\d{4}$/.test(zip)) {
+        postal.value = zip;
+      } else if (!/^\d{4}$/.test(postal.value.trim())) {
+        postal.value = "";
+      }
+    };
+
+    const syncLocation = async ({
+      loadRegions = false,
+      loadProvinces = false,
+      loadCities = false,
+      loadBarangays = false,
+    } = {}) => {
+      const seq = ++locationSeq;
       const v = values();
-      const c = getCity(v.region, v.province, v.city);
-      fillSelect(
-        region,
-        REGIONS.map((r) => r.name),
-        "Select region",
-      );
-      fillSelect(
-        province,
-        getProvinces(v.region).map((p) => p.name),
-        "Select province",
-      );
-      fillSelect(
-        city,
-        getCities(v.region, v.province).map((c2) => c2.name),
-        "Select city / municipality",
-      );
-      fillSelect(barangay, c ? c.barangays : [], "Select barangay");
-      fillSelect(postal, c ? [c.postal] : [], "Select postal code");
-      if (province) province.disabled = !v.region;
-      if (city) city.disabled = !v.province;
-      if (barangay) barangay.disabled = !v.city;
-      if (postal) postal.disabled = !v.city;
+
+      if (loadRegions) {
+        if (region) {
+          region.disabled = true;
+          setSelectPlaceholder(region, "Loading regions...");
+        }
+        regionsList = await fetchPsgcRegions();
+        if (cancelled || seq !== locationSeq) return;
+        fillSelect(
+          region,
+          regionsList.map((r) => r.name),
+          "Select region",
+        );
+        if (region) {
+          region.disabled = regionsList.length === 0;
+          const matched = findByName(regionsList, v.region);
+          region.value = matched ? matched.name : "";
+        }
+      }
+
+      const regObj = findByName(regionsList, region?.value);
+
+      if (loadProvinces) {
+        provincesList = [];
+        citiesList = [];
+        barangaysList = [];
+        setSelectPlaceholder(
+          province,
+          regObj ? "Loading provinces..." : "Select province",
+        );
+        setSelectPlaceholder(city, "Select city / municipality");
+        setSelectPlaceholder(barangay, "Select barangay");
+        if (province) province.disabled = true;
+        if (city) city.disabled = true;
+        if (barangay) barangay.disabled = true;
+        setPostalField(null);
+
+        if (regObj) {
+          provincesList = await fetchPsgcProvinces(regObj.code, regObj.name);
+          if (cancelled || seq !== locationSeq) return;
+          fillSelect(
+            province,
+            provincesList.map((p) => p.name),
+            "Select province",
+          );
+          if (province) province.disabled = provincesList.length === 0;
+        }
+      }
+
+      const provObj = findByName(provincesList, province?.value);
+
+      if (loadCities) {
+        citiesList = [];
+        barangaysList = [];
+        setSelectPlaceholder(
+          city,
+          regObj && provObj ? "Loading cities..." : "Select city / municipality",
+        );
+        setSelectPlaceholder(barangay, "Select barangay");
+        if (city) city.disabled = true;
+        if (barangay) barangay.disabled = true;
+        setPostalField(null);
+
+        if (regObj && provObj) {
+          citiesList = await fetchPsgcCitiesMunicipalities(
+            provObj,
+            regObj.code,
+          );
+          if (cancelled || seq !== locationSeq) return;
+          fillSelect(
+            city,
+            citiesList.map((c) => c.name),
+            "Select city / municipality",
+          );
+          if (city) city.disabled = citiesList.length === 0;
+        }
+      }
+
+      const cityObj = findByName(citiesList, city?.value);
+
+      if (loadBarangays) {
+        barangaysList = [];
+        setSelectPlaceholder(
+          barangay,
+          cityObj ? "Loading barangays..." : "Select barangay",
+        );
+        if (barangay) barangay.disabled = true;
+        setPostalField(cityObj);
+
+        if (cityObj) {
+          barangaysList = await fetchPsgcBarangays(cityObj.code);
+          if (cancelled || seq !== locationSeq) return;
+          fillSelect(barangay, barangaysList, "Select barangay");
+          if (barangay) barangay.disabled = barangaysList.length === 0;
+        }
+      }
     };
 
     const validate = (v) => {
@@ -149,28 +258,27 @@ export default function ShopSetupPage() {
       return errors;
     };
 
-    const handleRegionChange = () => {
+    const handleRegionChange = async () => {
       if (province) province.value = "";
       if (city) city.value = "";
       if (barangay) barangay.value = "";
       if (postal) postal.value = "";
-      syncLocation();
+      await syncLocation({ loadProvinces: true });
       if (submittedRef.current) render();
     };
 
-    const handleProvinceChange = () => {
+    const handleProvinceChange = async () => {
       if (city) city.value = "";
       if (barangay) barangay.value = "";
       if (postal) postal.value = "";
-      syncLocation();
+      await syncLocation({ loadCities: true });
       if (submittedRef.current) render();
     };
 
-    const handleCityChange = () => {
+    const handleCityChange = async () => {
       if (barangay) barangay.value = "";
-      const c = getCity(region?.value, province?.value, city?.value);
-      syncLocation();
-      if (postal) postal.value = c ? c.postal : "";
+      if (postal) postal.value = "";
+      await syncLocation({ loadBarangays: true });
       if (submittedRef.current) render();
     };
 
@@ -193,8 +301,8 @@ export default function ShopSetupPage() {
         const v = values();
         const firstName = v.firstName.trim();
         const lastName = v.lastName.trim();
-        await sellerApi.saveStore({
-          store_name: v.shopName,
+        const result = await sellerApi.saveStore({
+          store_name: v.shopName.trim(),
           first_name: firstName,
           last_name: lastName,
           full_name: `${firstName} ${lastName}`.trim(),
@@ -203,9 +311,12 @@ export default function ShopSetupPage() {
           province: v.province,
           city: v.city,
           barangay: v.barangay,
-          postal_code: v.postal,
-          street: v.address,
+          postal_code: v.postal.trim(),
+          street: v.address.trim(),
         });
+        if (!result?.success) {
+          throw new Error(result?.message || "Could not save your shop. Please try again.");
+        }
         try {
           const cachedUser = JSON.parse(
             localStorage.getItem("mithi_user") || "{}",
@@ -243,24 +354,24 @@ export default function ShopSetupPage() {
       if (submittedRef.current) render();
     };
 
-    syncLocation();
+    syncLocation({ loadRegions: true });
     if (phone) bindPhone(phone);
 
-    region.addEventListener("change", handleRegionChange);
-    province.addEventListener("change", handleProvinceChange);
-    city.addEventListener("change", handleCityChange);
-    form.addEventListener("submit", handleSubmit);
-    form.addEventListener("input", handleInput);
-    form.addEventListener("change", handleChange);
+    region?.addEventListener("change", handleRegionChange);
+    province?.addEventListener("change", handleProvinceChange);
+    city?.addEventListener("change", handleCityChange);
+    form?.addEventListener("submit", handleSubmit);
+    form?.addEventListener("input", handleInput);
+    form?.addEventListener("change", handleChange);
 
     return () => {
       cancelled = true;
-      region.removeEventListener("change", handleRegionChange);
-      province.removeEventListener("change", handleProvinceChange);
-      city.removeEventListener("change", handleCityChange);
-      form.removeEventListener("submit", handleSubmit);
-      form.removeEventListener("input", handleInput);
-      form.removeEventListener("change", handleChange);
+      region?.removeEventListener("change", handleRegionChange);
+      province?.removeEventListener("change", handleProvinceChange);
+      city?.removeEventListener("change", handleCityChange);
+      form?.removeEventListener("submit", handleSubmit);
+      form?.removeEventListener("input", handleInput);
+      form?.removeEventListener("change", handleChange);
     };
   }, [navigate]);
 
@@ -450,16 +561,17 @@ export default function ShopSetupPage() {
                   <label className="field-label" htmlFor="postal">
                     Postal code *
                   </label>
-                  <div className="select-wrap">
-                    <select
-                      className="control"
-                      id="postal"
-                      name="postal"
-                      disabled
-                      ref={postalRef}
-                    />
-                    <Icon name="chevron-down" />
-                  </div>
+                  <input
+                    className="control"
+                    id="postal"
+                    name="postal"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={4}
+                    placeholder="Enter 4-digit postal code"
+                    disabled
+                    ref={postalRef}
+                  />
                   <p className="field-error" id="postal-error" hidden></p>
                 </div>
               </div>

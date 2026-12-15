@@ -71,7 +71,7 @@ final class SellerProductApi
             header('Vary: Origin');
             header('Access-Control-Allow-Credentials: true');
             header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
-            header('Access-Control-Allow-Headers: Content-Type, Authorization, X-CSRF-Token');
+            header('Access-Control-Allow-Headers: Content-Type, Authorization, X-CSRF-Token, X-Mithi-Session');
         }
     }
 
@@ -150,54 +150,125 @@ final class SellerProductApi
         return $base . '-' . bin2hex(random_bytes(6));
     }
 
-    private function uploadDir(): string
+    /**
+     * Normalizes single-file or multi-file $_FILES entries into a list of file arrays.
+     *
+     * @return array<int, array{name: string, type: string, tmp_name: string, error: int, size: int}>
+     */
+    private function normalizeFiles(mixed $rawFiles): array
     {
-        $dir = dirname(__DIR__) . '/images/seller-products';
-        if (!is_dir($dir) && !mkdir($dir, 0775, true) && !is_dir($dir)) {
-            $this->fail(500, 'Could not prepare the image folder.');
+        if (!is_array($rawFiles) || !isset($rawFiles['name'])) {
+            return [];
         }
-        return $dir;
+        if (!is_array($rawFiles['name'])) {
+            return [[
+                'name' => (string) ($rawFiles['name'] ?? ''),
+                'type' => (string) ($rawFiles['type'] ?? ''),
+                'tmp_name' => (string) ($rawFiles['tmp_name'] ?? ''),
+                'error' => (int) ($rawFiles['error'] ?? UPLOAD_ERR_NO_FILE),
+                'size' => (int) ($rawFiles['size'] ?? 0),
+            ]];
+        }
+
+        $items = [];
+        $count = count($rawFiles['name']);
+        for ($i = 0; $i < $count; $i++) {
+            $items[] = [
+                'name' => (string) ($rawFiles['name'][$i] ?? ''),
+                'type' => (string) ($rawFiles['type'][$i] ?? ''),
+                'tmp_name' => (string) ($rawFiles['tmp_name'][$i] ?? ''),
+                'error' => (int) ($rawFiles['error'][$i] ?? UPLOAD_ERR_NO_FILE),
+                'size' => (int) ($rawFiles['size'][$i] ?? 0),
+            ];
+        }
+        return $items;
+    }
+
+    private function uploadToCloudinary(string $tmpPath, string $mimeType, string $originalName, string $folder): string
+    {
+        if (!function_exists('curl_init')) {
+            $this->fail(500, 'PHP cURL extension is required for image uploads.');
+        }
+
+        $cloudName = trim((string) (getenv('CLOUDINARY_CLOUD_NAME') ?: ''));
+        $apiKey    = trim((string) (getenv('CLOUDINARY_API_KEY') ?: ''));
+        $apiSecret = trim((string) (getenv('CLOUDINARY_API_SECRET') ?: ''));
+
+        if ($cloudName === '' || $apiKey === '' || $apiSecret === '') {
+            $this->fail(500, 'Image storage is not configured on the server.');
+        }
+
+        $timestamp = time();
+        $signature = sha1("folder={$folder}&timestamp={$timestamp}{$apiSecret}");
+
+        $ch = curl_init("https://api.cloudinary.com/v1_1/{$cloudName}/image/upload");
+        curl_setopt_array($ch, [
+            CURLOPT_POST           => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_POSTFIELDS     => [
+                'file'      => new CURLFile($tmpPath, $mimeType, $originalName !== '' ? $originalName : 'upload.jpg'),
+                'api_key'   => $apiKey,
+                'timestamp' => $timestamp,
+                'folder'    => $folder,
+                'signature' => $signature,
+            ],
+        ]);
+
+        $raw = curl_exec($ch);
+        $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $curlError = curl_error($ch);
+        curl_close($ch);
+
+        if ($raw === false || $curlError !== '') {
+            error_log('Cloudinary cURL error: ' . $curlError);
+            $this->fail(502, 'Could not connect to image storage.');
+        }
+
+        $decoded = json_decode($raw, true);
+        if ($httpCode < 200 || $httpCode >= 300 || !is_array($decoded) || empty($decoded['secure_url'])) {
+            error_log('Cloudinary upload failed (' . $httpCode . '): ' . $raw);
+            $this->fail(502, 'Could not upload the image.');
+        }
+
+        return (string) $decoded['secure_url'];
     }
 
     private function saveImages(int $productId, int $sortStart = 0): int
     {
-        $files = $_FILES['images'] ?? null;
-        if ($files === null) {
+        $files = $this->normalizeFiles($_FILES['images'] ?? null);
+        if ($files === []) {
             return 0;
         }
-        if (!is_array($files['name'])) {
-            $files = array_map(static fn($value) => [$value], $files);
-        }
-        $allowed = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp'];
-        $dir = $this->uploadDir();
+
+        $allowedMimes = ['image/jpeg', 'image/png', 'image/webp'];
         $finfo = new finfo(FILEINFO_MIME_TYPE);
         $saved = 0;
 
-        $count = count($files['name']);
-        for ($i = 0; $i < $count; $i++) {
-            if ((int) $files['error'][$i] === UPLOAD_ERR_NO_FILE) {
+        foreach ($files as $file) {
+            if ($file['error'] === UPLOAD_ERR_NO_FILE) {
                 continue;
             }
-            if ((int) $files['error'][$i] !== UPLOAD_ERR_OK || (int) $files['size'][$i] > self::MAX_IMAGE_SIZE) {
+            if ($file['error'] !== UPLOAD_ERR_OK || $file['size'] > self::MAX_IMAGE_SIZE) {
                 $this->fail(422, 'Each image must be 5 MB or smaller.');
             }
-            $tmp = (string) $files['tmp_name'][$i];
-            $mime = is_uploaded_file($tmp) ? $finfo->file($tmp) : '';
-            if (!isset($allowed[$mime]) || @getimagesize($tmp) === false) {
+            $tmp = $file['tmp_name'];
+            $mime = is_uploaded_file($tmp) ? (string) $finfo->file($tmp) : '';
+            if (!in_array($mime, $allowedMimes, true) || @getimagesize($tmp) === false) {
                 $this->fail(422, 'Images must be JPEG, PNG, or WebP.');
             }
-            $name = bin2hex(random_bytes(16)) . '.' . $allowed[$mime];
-            if (!move_uploaded_file($tmp, $dir . '/' . $name)) {
-                $this->fail(500, 'Could not save the uploaded image.');
-            }
+
+            $secureUrl = $this->uploadToCloudinary($tmp, $mime, $file['name'], 'mithi/products');
+
             $this->db->prepare(
-                'INSERT INTO product_images (id, product_id, url, alt, sort_order) VALUES (:id, :p, :u, :a, :s)'
+                'INSERT INTO product_images (id, product_id, url, image_url, alt, sort_order)
+                 VALUES (:id, :p, :u, :iu, :a, :s)'
             )->execute([
                 'id' => $this->nextId('product_images'),
-                'p' => $productId,
-                'u' => '/api/images/seller-products/' . $name,
-                'a' => null,
-                's' => $sortStart + $saved,
+                'p'  => $productId,
+                'u'  => $secureUrl,
+                'iu' => $secureUrl,
+                'a'  => null,
+                's'  => $sortStart + $saved,
             ]);
             $saved++;
         }
@@ -220,19 +291,24 @@ final class SellerProductApi
 
     private function csrfKey(): string
     {
-        $secret = getenv('APP_KEY') ?: getenv('CSRF_SECRET') ?: '';
-        if ($secret === '') {
-            $secret = hash('sha256', __FILE__ . '|' . (string) ($_SERVER['SERVER_SOFTWARE'] ?? 'mithi'));
-        }
-        return hash_hmac('sha256', 'seller-csrf:' . $this->userId, $secret);
+        $secret = getenv('APP_KEY')
+            ?: getenv('CSRF_SECRET')
+            ?: getenv('TIDB_PASSWORD')
+            ?: getenv('DB_PASS')
+            ?: 'mithi_fallback_secret_2026';
+        return hash_hmac('sha256', 'mithi_seller_csrf_v1:' . $this->userId, $secret);
     }
 
     private function issueCsrfToken(): string
     {
-        if (empty($_SESSION['csrf_token']) || !is_string($_SESSION['csrf_token'])) {
-            $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+        if (session_status() === PHP_SESSION_ACTIVE && !empty($_SESSION['csrf_token']) && is_string($_SESSION['csrf_token'])) {
+            return $_SESSION['csrf_token'];
         }
-        return $_SESSION['csrf_token'];
+        $token = $this->csrfKey();
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            $_SESSION['csrf_token'] = $token;
+        }
+        return $token;
     }
 
     private function requireCsrf(array $input): void
@@ -242,14 +318,12 @@ final class SellerProductApi
             $this->fail(403, 'Your session expired. Refresh the page and try again.');
         }
 
-        $stored = $_SESSION['csrf_token'] ?? '';
+        $stored = (session_status() === PHP_SESSION_ACTIVE) ? ($_SESSION['csrf_token'] ?? '') : '';
         if (is_string($stored) && $stored !== '' && hash_equals($stored, $submitted)) {
             return;
         }
 
-        // Fallback when cross-site session cookies are dropped on an authenticated user session
-        $expectedFallback = $this->csrfKey();
-        if ($this->userId > 0 && hash_equals($expectedFallback, $submitted)) {
+        if ($this->userId > 0 && hash_equals($this->csrfKey(), $submitted)) {
             return;
         }
 
@@ -262,9 +336,7 @@ final class SellerProductApi
         $user->execute(['id' => $this->userId]);
         $account = $user->fetch();
         $address = $this->db->prepare(
-            "SELECT SUBSTRING_INDEX(full_name, ' ', 1) AS first_name,
-                    CASE WHEN full_name LIKE '% %' THEN SUBSTRING(full_name, LOCATE(' ', full_name) + 1) ELSE '' END AS last_name,
-                    phone, region, province, city, barangay, postal_code, street
+            "SELECT first_name, last_name, phone, region, province, city, barangay, postal_code, street
              FROM addresses WHERE user_id = :id AND label = 'Seller Pickup' ORDER BY id DESC LIMIT 1"
         );
         $address->execute(['id' => $this->userId]);
@@ -275,7 +347,7 @@ final class SellerProductApi
         ];
     }
 
-    private function saveStoreLogo(): ?array
+    private function saveStoreLogo(): ?string
     {
         $file = $_FILES['logo'] ?? null;
         if ($file === null) {
@@ -284,10 +356,11 @@ final class SellerProductApi
         if (!is_array($file)) {
             $this->fail(422, 'Choose a valid shop logo image.');
         }
-        if ((int) ($file['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
+        $errorCode = (int) ($file['error'] ?? UPLOAD_ERR_NO_FILE);
+        if ($errorCode === UPLOAD_ERR_NO_FILE) {
             return null;
         }
-        if ((int) ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+        if ($errorCode !== UPLOAD_ERR_OK) {
             $this->fail(422, 'Choose a valid shop logo image.');
         }
         if ((int) ($file['size'] ?? 0) > self::MAX_IMAGE_SIZE) {
@@ -296,23 +369,19 @@ final class SellerProductApi
 
         $temporaryPath = (string) ($file['tmp_name'] ?? '');
         $mime = is_uploaded_file($temporaryPath)
-            ? (new finfo(FILEINFO_MIME_TYPE))->file($temporaryPath)
-            : false;
-        $allowed = ['image/jpeg' => 'jpg', 'image/png' => 'png', 'image/webp' => 'webp'];
-        if (!is_string($mime) || !isset($allowed[$mime]) || @getimagesize($temporaryPath) === false) {
+            ? (string) (new finfo(FILEINFO_MIME_TYPE))->file($temporaryPath)
+            : '';
+        $allowedMimes = ['image/jpeg', 'image/png', 'image/webp'];
+        if (!in_array($mime, $allowedMimes, true) || @getimagesize($temporaryPath) === false) {
             $this->fail(422, 'Shop logos must be JPEG, PNG, or WebP images.');
         }
 
-        $name = bin2hex(random_bytes(16)) . '.' . $allowed[$mime];
-        $path = $this->uploadDir() . '/' . $name;
-        if (!move_uploaded_file($temporaryPath, $path)) {
-            $this->fail(500, 'Could not save the shop logo.');
-        }
-
-        return [
-            'url' => '/api/images/seller-products/' . $name,
-            'path' => $path,
-        ];
+        return $this->uploadToCloudinary(
+            $temporaryPath,
+            $mime,
+            (string) ($file['name'] ?? 'logo.png'),
+            'mithi/stores'
+        );
     }
 
     private function saveStore(array $input): never
@@ -338,9 +407,9 @@ final class SellerProductApi
 
         $slugBase = strtolower(trim(preg_replace('/[^A-Za-z0-9]+/', '-', $name) ?? '', '-'));
         $slug = substr($slugBase ?: 'seller-store', 0, 120) . '-' . bin2hex(random_bytes(4));
-        $logoUpload = null;
+        $logoUrl = $this->saveStoreLogo();
+
         try {
-            $logoUpload = $this->saveStoreLogo();
             $this->db->beginTransaction();
             if ($this->store === null) {
                 $storeId = $this->nextId('stores');
@@ -369,11 +438,11 @@ final class SellerProductApi
                     'owner_id' => $this->userId,
                 ]);
             }
-            if ($logoUpload !== null) {
+            if ($logoUrl !== null) {
                 $this->db->prepare(
                     'UPDATE stores SET logo_url = :logo_url WHERE id = :id AND owner_id = :owner_id'
                 )->execute([
-                    'logo_url' => $logoUpload['url'],
+                    'logo_url' => $logoUrl,
                     'id' => $storeId,
                     'owner_id' => $this->userId,
                 ]);
@@ -393,8 +462,7 @@ final class SellerProductApi
             $existingAddress->execute(['id' => $this->userId]);
             $addressId = $existingAddress->fetchColumn();
             $addressData = [
-                'first_name' => $firstName,
-                'last_name' => $lastName,
+                'full_name' => trim($firstName . ' ' . $lastName),
                 'phone' => $phone,
                 'region' => $region,
                 'province' => $province,
@@ -406,13 +474,13 @@ final class SellerProductApi
             if ($addressId === false) {
                 $this->db->prepare(
                     "INSERT INTO addresses
-                        (id, user_id, label, first_name, last_name, phone, region, province, city, barangay, postal_code, street, is_default)
+                        (id, user_id, label, full_name, phone, region, province, city, barangay, postal_code, street, is_default)
                      VALUES
-                        (:id, :user_id, 'Seller Pickup', :first_name, :last_name, :phone, :region, :province, :city, :barangay, :postal_code, :street, 0)"
+                        (:id, :user_id, 'Seller Pickup', :full_name, :phone, :region, :province, :city, :barangay, :postal_code, :street, 0)"
                 )->execute(['id' => $this->nextId('addresses'), 'user_id' => $this->userId] + $addressData);
             } else {
                 $this->db->prepare(
-                    "UPDATE addresses SET first_name = :first_name, last_name = :last_name, phone = :phone, region = :region,
+                    "UPDATE addresses SET full_name = :full_name, phone = :phone, region = :region,
                         province = :province, city = :city, barangay = :barangay, postal_code = :postal_code, street = :street
                      WHERE id = :id AND user_id = :user_id"
                 )->execute($addressData + ['id' => (int) $addressId, 'user_id' => $this->userId]);
@@ -431,9 +499,6 @@ final class SellerProductApi
         } catch (Throwable $error) {
             if ($this->db->inTransaction()) {
                 $this->db->rollBack();
-            }
-            if ($logoUpload !== null && is_file($logoUpload['path']) && !unlink($logoUpload['path'])) {
-                error_log('Could not remove an unsaved shop logo upload.');
             }
             error_log('Seller store save failed: ' . $error->getMessage());
             $this->fail(500, 'Could not save your store details. Please try again.');
@@ -520,7 +585,7 @@ final class SellerProductApi
         $reviewsQuery = $this->db->prepare("
             SELECT r.id, r.rating, r.comment, r.created_at,
                    p.id AS product_id, p.name AS product_name,
-                   (SELECT pi.url FROM product_images pi
+                   (SELECT COALESCE(NULLIF(pi.image_url, ''), pi.url) FROM product_images pi
                     WHERE pi.product_id = p.id
                     ORDER BY pi.sort_order ASC, pi.id ASC LIMIT 1) AS product_image,
                    u.first_name, u.last_name, u.profile_image_url AS reviewer_photo,
@@ -740,7 +805,7 @@ final class SellerProductApi
                     c.name AS category_name,
                     CONCAT('MTH-', LPAD(p.id, 6, '0')) AS sku,
                     (SELECT COALESCE(SUM(i.quantity), 0) FROM inventory i WHERE i.product_id = p.id) AS quantity,
-                    (SELECT pi.url FROM product_images pi WHERE pi.product_id = p.id
+                    (SELECT COALESCE(NULLIF(pi.image_url, ''), pi.url) FROM product_images pi WHERE pi.product_id = p.id
                      ORDER BY pi.sort_order ASC, pi.id ASC LIMIT 1) AS image
              FROM products p
              LEFT JOIN categories c ON c.id = p.category_id
@@ -784,7 +849,7 @@ final class SellerProductApi
     {
         $product = $this->ownProduct($id);
         $images = $this->db->prepare(
-            'SELECT id, url FROM product_images WHERE product_id = :p ORDER BY sort_order ASC, id ASC'
+            'SELECT id, COALESCE(NULLIF(image_url, \'\'), url) AS url FROM product_images WHERE product_id = :p ORDER BY sort_order ASC, id ASC'
         );
         $images->execute(['p' => $id]);
         $stock = $this->db->prepare(
@@ -861,10 +926,15 @@ final class SellerProductApi
         }
         $status = $requested === 'active' && $quantity > 0 ? 'active' : 'draft';
 
-        if (
-            $requested === 'active'
-            && ($_FILES['images']['error'][0] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE
-        ) {
+        $normalizedFiles = $this->normalizeFiles($_FILES['images'] ?? null);
+        $hasUploadedPhoto = false;
+        foreach ($normalizedFiles as $file) {
+            if ($file['error'] !== UPLOAD_ERR_NO_FILE) {
+                $hasUploadedPhoto = true;
+                break;
+            }
+        }
+        if ($requested === 'active' && !$hasUploadedPhoto) {
             $this->fail(422, 'Add at least one product photo.');
         }
 
@@ -1191,5 +1261,4 @@ final class SellerProductApi
         }
     }
 }
-
 (new SellerProductApi())->run();

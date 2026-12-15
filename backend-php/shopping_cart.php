@@ -17,33 +17,175 @@ final class CartApiException extends RuntimeException
 
 final class CartRepository
 {
-    private const PRICE_SQL = '(CASE
-        WHEN p.sale_price IS NOT NULL AND p.sale_price > 0 AND p.sale_price < p.base_price
-        THEN p.sale_price
-        ELSE p.base_price
-    END)';
-
     public function __construct(private PDO $database)
     {
     }
-    private function ensureBudgetColumn(): void
+
+    private function hasFlashSalesTable(): bool
     {
-        $check = $this->database->query("SHOW COLUMNS FROM carts LIKE 'budget_limit'");
-        if ($check && $check->fetch() === false) {
-            $this->database->exec('ALTER TABLE carts ADD COLUMN budget_limit DECIMAL(10,2) NULL DEFAULT NULL AFTER name');
+        static $hasTable = null;
+        if ($hasTable !== null) {
+            return $hasTable;
         }
+
+        try {
+            $stmt = $this->database->query("SHOW TABLES LIKE 'flash_sales'");
+            $hasTable = ($stmt !== false && $stmt->fetchColumn() !== false);
+        } catch (Throwable) {
+            $hasTable = false;
+        }
+
+        return $hasTable;
+    }
+
+    private function activeFlashPriceSql(string $productAlias = 'p'): string
+    {
+        if (!$this->hasFlashSalesTable()) {
+            return 'NULL';
+        }
+
+        return "(SELECT fs.flash_price
+            FROM flash_sales fs
+            WHERE fs.product_id = {$productAlias}.id
+              AND fs.status = 'active'
+              AND fs.flash_stock > 0
+              AND fs.starts_at <= NOW()
+              AND fs.ends_at >= NOW()
+            ORDER BY fs.flash_price ASC, fs.id DESC
+            LIMIT 1)";
+    }
+
+    private function productEffectivePriceSql(string $alias = 'p'): string
+    {
+        $baseOrSale = "(CASE
+            WHEN {$alias}.sale_price IS NOT NULL AND {$alias}.sale_price > 0 AND {$alias}.sale_price < {$alias}.base_price
+            THEN {$alias}.sale_price
+            ELSE {$alias}.base_price
+        END)";
+        $flashSubquery = $this->activeFlashPriceSql($alias);
+        if ($flashSubquery === 'NULL') {
+            return $baseOrSale;
+        }
+
+        return "(CASE
+            WHEN {$flashSubquery} IS NOT NULL
+                AND {$flashSubquery} > 0
+                AND {$flashSubquery} < {$baseOrSale}
+            THEN {$flashSubquery}
+            ELSE {$baseOrSale}
+        END)";
+    }
+
+    private function fetchActiveFlashPrice(int $productId): ?float
+    {
+        if (!$this->hasFlashSalesTable()) {
+            return null;
+        }
+
+        $stmt = $this->database->prepare("
+            SELECT fs.flash_price
+            FROM flash_sales fs
+            WHERE fs.product_id = :product_id
+              AND fs.status = 'active'
+              AND fs.flash_stock > 0
+              AND fs.starts_at <= NOW()
+              AND fs.ends_at >= NOW()
+            ORDER BY fs.flash_price ASC, fs.id DESC
+            LIMIT 1
+        ");
+        $stmt->execute(['product_id' => $productId]);
+        $flashPrice = $stmt->fetchColumn();
+        if ($flashPrice === false || $flashPrice === null || (float) $flashPrice <= 0) {
+            return null;
+        }
+
+        return round((float) $flashPrice, 2);
+    }
+
+    public static function effectiveUnitPrice(
+        float $basePrice,
+        mixed $salePrice,
+        mixed $variantPriceOverride = null,
+        mixed $flashPrice = null
+    ): float {
+        $productPrice = ($salePrice !== null && $salePrice !== '' && (float) $salePrice > 0 && (float) $salePrice < $basePrice)
+            ? (float) $salePrice
+            : $basePrice;
+
+        if ($flashPrice !== null && $flashPrice !== '') {
+            $flash = (float) $flashPrice;
+            if ($flash > 0 && ($productPrice <= 0 || $flash < $productPrice)) {
+                $productPrice = $flash;
+            }
+        }
+
+        if ($variantPriceOverride !== null && $variantPriceOverride !== '') {
+            $override = (float) $variantPriceOverride;
+            if ($override > 0) {
+                return round(min($productPrice, $override), 2);
+            }
+        }
+
+        return round(max(0.0, $productPrice), 2);
+    }
+
+    private function hasBudgetColumn(): bool
+    {
+        static $hasCol = null;
+        if ($hasCol !== null) {
+            return $hasCol;
+        }
+        $check = $this->database->query("SHOW COLUMNS FROM carts LIKE 'budget_limit'");
+        $hasCol = ($check && $check->fetch() !== false);
+        return $hasCol;
+    }
+
+    private function computeLiveCartTotals(int $cartId): array
+    {
+        $flashSql = $this->activeFlashPriceSql('p');
+        $stmt = $this->database->prepare("
+            SELECT
+                ci.id AS cart_item_id,
+                ci.quantity,
+                p.base_price,
+                p.sale_price,
+                {$flashSql} AS flash_price,
+                v.price_override
+            FROM cart_items ci
+            INNER JOIN products p ON p.id = ci.product_id
+            LEFT JOIN product_variants v ON v.id = ci.variant_id
+            WHERE ci.cart_id = :cart_id
+        ");
+        $stmt->execute(['cart_id' => $cartId]);
+        $rows = $stmt->fetchAll();
+
+        $itemCount = 0;
+        $total = 0.0;
+        foreach ($rows as $row) {
+            $qty = max(0, (int) $row['quantity']);
+            $unit = self::effectiveUnitPrice(
+                (float) $row['base_price'],
+                $row['sale_price'],
+                $row['price_override'],
+                $row['flash_price']
+            );
+            $itemCount++;
+            $total += round($unit * $qty, 2);
+        }
+
+        return [
+            'item_count' => $itemCount,
+            'total' => round($total, 2),
+        ];
     }
 
     public function getUserActiveCarts(int $userId): array
     {
-        $this->ensureBudgetColumn();
+        $budgetSelect = $this->hasBudgetColumn() ? 'c.budget_limit' : 'NULL AS budget_limit';
         $query = $this->database->prepare("
-            SELECT c.id, c.name, c.budget_limit, COUNT(ci.id) AS item_count,
-                   COALESCE(SUM(ci.unit_price * ci.quantity), 0) AS total
+            SELECT c.id, c.name, {$budgetSelect}
             FROM carts c
-            LEFT JOIN cart_items ci ON ci.cart_id = c.id
             WHERE c.user_id = :user_id AND c.status = 'active'
-            GROUP BY c.id, c.name, c.budget_limit
             ORDER BY c.id ASC
         ");
         $query->execute(['user_id' => $userId]);
@@ -65,14 +207,14 @@ final class CartRepository
         foreach ($carts as &$c) {
             $c['id'] = (int) $c['id'];
             $c['budget_limit'] = $c['budget_limit'] === null ? null : round((float) $c['budget_limit'], 2);
-            $c['item_count'] = (int) $c['item_count'];
-            $c['total'] = round((float) $c['total'], 2);
+            $live = $this->computeLiveCartTotals($c['id']);
+            $c['item_count'] = $live['item_count'];
+            $c['total'] = $live['total'];
         }
         unset($c);
 
         return $carts;
     }
-
 
     public function resolveActiveCartId(int $userId, ?int $requestedCartId = null): int
     {
@@ -130,10 +272,13 @@ final class CartRepository
             throw new CartApiException(404, 'Cart not found.');
         }
     }
+
     public function setCartBudget(int $userId, int $cartId, ?float $budgetLimit): void
     {
-        $this->ensureBudgetColumn();
-                if ($budgetLimit !== null && (!is_finite($budgetLimit) || $budgetLimit < 0 || $budgetLimit > 1000000)) {
+        if (!$this->hasBudgetColumn()) {
+            throw new CartApiException(422, 'Cart budget is not enabled on this database.');
+        }
+        if ($budgetLimit !== null && (!is_finite($budgetLimit) || $budgetLimit < 0 || $budgetLimit > 1000000)) {
             throw new CartApiException(422, 'Budget limit must be between ₱1 and ₱1,000,000.');
         }
 
@@ -149,7 +294,6 @@ final class CartRepository
             throw new CartApiException(404, 'Cart not found.');
         }
     }
-
 
     public function deleteCart(int $userId, int $cartId): int
     {
@@ -224,18 +368,18 @@ final class CartRepository
                 $this->database->prepare(
                     'UPDATE cart_items SET quantity = :qty, unit_price = :price, updated_at = NOW() WHERE id = :id'
                 )->execute([
-                            'qty' => $mergedQty,
-                            'price' => $srcItem['unit_price'],
-                            'id' => $existingTarget['id'],
-                        ]);
+                    'qty' => $mergedQty,
+                    'price' => $srcItem['unit_price'],
+                    'id' => $existingTarget['id'],
+                ]);
                 $this->database->prepare('DELETE FROM cart_items WHERE id = :id')->execute(['id' => $cartItemId]);
             } else {
                 $this->database->prepare(
                     'UPDATE cart_items SET cart_id = :target_cart_id, updated_at = NOW() WHERE id = :id'
                 )->execute([
-                            'target_cart_id' => $targetCartId,
-                            'id' => $cartItemId,
-                        ]);
+                    'target_cart_id' => $targetCartId,
+                    'id' => $cartItemId,
+                ]);
             }
 
             $this->database->commit();
@@ -249,7 +393,7 @@ final class CartRepository
         return $this->getCart($userId, $sourceCartId);
     }
 
-        public function getCart(int $userId, int $cartId): array
+    public function getCart(int $userId, int $cartId): array
     {
         $categorySelect = "'' AS category,";
         $categoryJoin = '';
@@ -277,10 +421,12 @@ final class CartRepository
                 }
             }
         }
+
         $storeCols = $this->database->query('SHOW COLUMNS FROM stores')->fetchAll(PDO::FETCH_COLUMN);
         $storeProvSql = in_array('province', $storeCols, true) ? "COALESCE(s.province, '')" : "''";
         $storeRegSql = in_array('region', $storeCols, true) ? "COALESCE(s.region, '')" : "''";
         $storeCitySql = in_array('city', $storeCols, true) ? "COALESCE(s.city, '')" : "''";
+        $flashSql = $this->activeFlashPriceSql('p');
 
         $query = $this->database->prepare("
             SELECT
@@ -289,17 +435,24 @@ final class CartRepository
                 ci.variant_id,
                 v.size,
                 v.color,
+                v.price_override,
                 p.name AS product_name,
+                p.base_price,
+                p.sale_price,
+                {$flashSql} AS flash_price,
                 {$categorySelect}
                 p.store_id,
                 COALESCE(s.name, 'Mithi Seller') AS store_name,
+                {$storeProvSql} AS store_province,
+                {$storeRegSql} AS store_region,
+                {$storeCitySql} AS store_city,
                 (
                     SELECT pi.url FROM product_images pi
                     WHERE pi.product_id = p.id
                     ORDER BY pi.sort_order ASC, pi.id ASC
                     LIMIT 1
                 ) AS image_url,
-                ci.unit_price AS price,
+                ci.unit_price AS stored_unit_price,
                 (
                     SELECT COALESCE(SUM(GREATEST(i.quantity - i.reserved, 0)), 0)
                     FROM inventory i
@@ -316,7 +469,6 @@ final class CartRepository
             ORDER BY s.name ASC, ci.id DESC
         ");
 
-
         $query->execute(['cart_id' => $cartId]);
         $items = $query->fetchAll();
         $total = 0.0;
@@ -325,7 +477,15 @@ final class CartRepository
             $item['cart_item_id'] = (int) $item['cart_item_id'];
             $item['product_id'] = (int) $item['product_id'];
             $item['variant_id'] = $item['variant_id'] === null ? null : (int) $item['variant_id'];
-            $item['price'] = (float) $item['price'];
+            $effectivePrice = self::effectiveUnitPrice(
+                (float) $item['base_price'],
+                $item['sale_price'],
+                $item['price_override'],
+                $item['flash_price']
+            );
+            $item['price'] = $effectivePrice;
+            $item['unit_price'] = $effectivePrice;
+            $item['original_price'] = (float) $item['base_price'];
             $item['quantity'] = (int) $item['quantity'];
             $item['stock'] = (int) $item['stock'];
             $item['size'] = $item['size'] === null ? null : (string) $item['size'];
@@ -338,9 +498,7 @@ final class CartRepository
             $item['store_province'] = trim((string) ($item['store_province'] ?? ''));
             $item['store_region'] = trim((string) ($item['store_region'] ?? ''));
             $item['store_city'] = trim((string) ($item['store_city'] ?? ''));
-
-
-
+            unset($item['base_price'], $item['sale_price'], $item['flash_price'], $item['price_override'], $item['stored_unit_price']);
         }
         unset($item);
 
@@ -351,10 +509,11 @@ final class CartRepository
         $variantsByProduct = [];
         if ($productIds !== []) {
             $placeholders = implode(',', array_fill(0, count($productIds), '?'));
+            $productEffectiveSql = $this->productEffectivePriceSql('p');
             $variants = $this->database->prepare("
                 SELECT
                     v.product_id, v.id, v.sku, v.size, v.color,
-                    COALESCE(v.price_override, " . self::PRICE_SQL . ") AS price,
+                    COALESCE(v.price_override, {$productEffectiveSql}) AS price,
                     (
                         SELECT COALESCE(SUM(GREATEST(i.quantity - i.reserved, 0)), 0)
                         FROM inventory i
@@ -396,11 +555,11 @@ final class CartRepository
         $this->database->beginTransaction();
         try {
             $product = $this->database->prepare(
-                'SELECT p.id, ' . self::PRICE_SQL . " AS price, p.status,
+                'SELECT p.id, p.base_price, p.sale_price, p.status,
                     (SELECT COALESCE(SUM(GREATEST(i.quantity - i.reserved, 0)), 0)
                      FROM inventory i
                      WHERE i.product_id = p.id AND (:variant_check IS NULL OR i.variant_id = :variant_match)) AS stock
-                 FROM products p WHERE p.id = :product_id LIMIT 1"
+                 FROM products p WHERE p.id = :product_id LIMIT 1'
             );
             $product->execute([
                 'product_id' => $productId,
@@ -412,20 +571,26 @@ final class CartRepository
                 throw new CartApiException(404, 'That product is not available.');
             }
 
-            $unitPrice = (float) $row['price'];
+            $override = null;
             if ($variantId !== null) {
                 $variant = $this->database->prepare(
                     'SELECT price_override FROM product_variants WHERE id = :id AND product_id = :product_id AND is_active = 1'
                 );
                 $variant->execute(['id' => $variantId, 'product_id' => $productId]);
-                $override = $variant->fetchColumn();
-                if ($override === false) {
+                $foundOverride = $variant->fetchColumn();
+                if ($foundOverride === false) {
                     throw new CartApiException(404, 'That product option is not available.');
                 }
-                if ($override !== null) {
-                    $unitPrice = (float) $override;
-                }
+                $override = $foundOverride;
             }
+
+            $flashPrice = $this->fetchActiveFlashPrice($productId);
+            $unitPrice = self::effectiveUnitPrice(
+                (float) $row['base_price'],
+                $row['sale_price'],
+                $override,
+                $flashPrice
+            );
 
             $stock = (int) $row['stock'];
             $existing = $this->database->prepare(
@@ -479,13 +644,17 @@ final class CartRepository
     {
         $this->database->beginTransaction();
         try {
+            $flashSql = $this->activeFlashPriceSql('p');
             $query = $this->database->prepare("
-                SELECT ci.id, ci.product_id, ci.variant_id, ci.unit_price,
+                SELECT ci.id, ci.product_id, ci.variant_id, p.base_price, p.sale_price,
+                    {$flashSql} AS flash_price, v.price_override,
                     (SELECT COALESCE(SUM(GREATEST(i.quantity - i.reserved, 0)), 0)
                      FROM inventory i
                      WHERE i.product_id = ci.product_id
                        AND (ci.variant_id IS NULL OR i.variant_id = ci.variant_id)) AS stock
                 FROM cart_items ci
+                INNER JOIN products p ON p.id = ci.product_id
+                LEFT JOIN product_variants v ON v.id = ci.variant_id
                 WHERE ci.id = :cart_item_id AND ci.cart_id = :cart_id
                 FOR UPDATE
             ");
@@ -499,10 +668,16 @@ final class CartRepository
                 throw new CartApiException(409, 'Not enough stock available.', ['available_stock' => $stock]);
             }
 
-            $update = $this->database->prepare(
-                'UPDATE cart_items SET quantity = :quantity, updated_at = NOW() WHERE id = :id'
+            $unitPrice = self::effectiveUnitPrice(
+                (float) $item['base_price'],
+                $item['sale_price'],
+                $item['price_override'],
+                $item['flash_price']
             );
-            $update->execute(['quantity' => $quantity, 'id' => $cartItemId]);
+            $update = $this->database->prepare(
+                'UPDATE cart_items SET quantity = :quantity, unit_price = :price, updated_at = NOW() WHERE id = :id'
+            );
+            $update->execute(['quantity' => $quantity, 'price' => $unitPrice, 'id' => $cartItemId]);
             $this->database->commit();
         } catch (Throwable $error) {
             if ($this->database->inTransaction()) {
@@ -532,16 +707,17 @@ final class CartRepository
             $productId = (int) $item['product_id'];
             $targetQuantity = $quantity ?? (int) $item['quantity'];
 
-            $variant = $this->database->prepare(
-                'SELECT v.id, COALESCE(v.price_override, ' . self::PRICE_SQL . ') AS price,
+            $flashSql = $this->activeFlashPriceSql('p');
+            $variant = $this->database->prepare("
+                SELECT v.id, p.base_price, p.sale_price, {$flashSql} AS flash_price, v.price_override,
                     (SELECT COALESCE(SUM(GREATEST(i.quantity - i.reserved, 0)), 0)
                      FROM inventory i
                      WHERE i.product_id = v.product_id AND i.variant_id = v.id) AS stock
                  FROM product_variants v
                  INNER JOIN products p ON p.id = v.product_id
                  WHERE v.id = :variant_id AND v.product_id = :product_id AND v.is_active = 1
-                 LIMIT 1'
-            );
+                 LIMIT 1
+            ");
             $variant->execute(['variant_id' => $variantId, 'product_id' => $productId]);
             $option = $variant->fetch();
             if (!$option) {
@@ -549,6 +725,12 @@ final class CartRepository
             }
 
             $stock = (int) $option['stock'];
+            $effectivePrice = self::effectiveUnitPrice(
+                (float) $option['base_price'],
+                $option['sale_price'],
+                $option['price_override'],
+                $option['flash_price']
+            );
             $sibling = $this->database->prepare(
                 'SELECT id, quantity FROM cart_items
                  WHERE cart_id = :cart_id AND product_id = :product_id
@@ -570,7 +752,7 @@ final class CartRepository
                 }
                 $this->database->prepare(
                     'UPDATE cart_items SET quantity = :quantity, unit_price = :price, updated_at = NOW() WHERE id = :id'
-                )->execute(['quantity' => $merged, 'price' => (float) $option['price'], 'id' => $other['id']]);
+                )->execute(['quantity' => $merged, 'price' => $effectivePrice, 'id' => $other['id']]);
                 $this->database->prepare('DELETE FROM cart_items WHERE id = :id')->execute(['id' => $cartItemId]);
             } else {
                 if ($targetQuantity > $stock) {
@@ -579,11 +761,11 @@ final class CartRepository
                 $this->database->prepare(
                     'UPDATE cart_items SET variant_id = :variant_id, quantity = :quantity, unit_price = :price, updated_at = NOW() WHERE id = :id'
                 )->execute([
-                            'variant_id' => $variantId,
-                            'quantity' => $targetQuantity,
-                            'price' => (float) $option['price'],
-                            'id' => $cartItemId,
-                        ]);
+                    'variant_id' => $variantId,
+                    'quantity' => $targetQuantity,
+                    'price' => $effectivePrice,
+                    'id' => $cartItemId,
+                ]);
             }
 
             $this->database->commit();
@@ -703,6 +885,7 @@ final class CartController
                 $name = (string) ($input['name'] ?? '');
                 $this->repository->renameCart($userId, $cartId, $name);
                 self::respond(true, 'Cart renamed.', $this->repository->getCart($userId, $cartId));
+
             case 'set_budget':
                 $rawBudget = $input['budget_limit'] ?? null;
                 $budget = ($rawBudget === null || $rawBudget === '') ? null : (float) $rawBudget;
@@ -712,6 +895,7 @@ final class CartController
                     $budget === null ? 'Cart budget cleared.' : 'Cart budget updated.',
                     $this->repository->getCart($userId, $cartId)
                 );
+
             case 'delete_cart':
                 $fallbackCartId = $this->repository->deleteCart($userId, $cartId);
                 self::respond(true, 'Cart deleted.', $this->repository->getCart($userId, $fallbackCartId));
@@ -774,7 +958,34 @@ final class CartController
                 if ($cart['items'] === []) {
                     throw new CartApiException(422, 'Your cart is empty.');
                 }
-                foreach ($cart['items'] as $item) {
+
+                $selectedIds = null;
+                if (array_key_exists('cartItemIds', $input)) {
+                    if (!is_array($input['cartItemIds']) || $input['cartItemIds'] === []) {
+                        throw new CartApiException(422, 'Select at least one cart item to check out.');
+                    }
+                    $selectedIds = [];
+                    foreach ($input['cartItemIds'] as $rawId) {
+                        $validId = $this->positiveInteger($rawId);
+                        if ($validId === null) {
+                            throw new CartApiException(422, 'Invalid cart item ID.');
+                        }
+                        $selectedIds[$validId] = true;
+                    }
+                }
+
+                $itemsToCheck = $selectedIds === null
+                    ? $cart['items']
+                    : array_values(array_filter(
+                        $cart['items'],
+                        static fn(array $item): bool => isset($selectedIds[(int) $item['cart_item_id']])
+                    ));
+
+                if ($selectedIds !== null && count($itemsToCheck) !== count($selectedIds)) {
+                    throw new CartApiException(404, 'One or more selected cart items were not found in this cart.');
+                }
+
+                foreach ($itemsToCheck as $item) {
                     if ($item['stock'] < $item['quantity']) {
                         throw new CartApiException(409, 'Stock has changed. Please update your cart.', [
                             'product_id' => $item['product_id'],
