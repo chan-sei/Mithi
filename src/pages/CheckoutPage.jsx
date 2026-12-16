@@ -1413,13 +1413,20 @@ export default function CheckoutPage() {
                   padding: ".5rem .8rem",
                   fontSize: 13.5,
                 }}
-                value={form.paymentMethod}
+                value={paymentOptionsReady && availablePayments.some(option => option.key === form.paymentMethod) ? form.paymentMethod : ""}
                 onChange={(e) => setField("paymentMethod", e.target.value)}
               >
-                {!paymentOptionsReady || availablePayments.length === 0
-                  ? <option value="">No payment method available</option>
-                  : availablePayments.map((p) => <option key={p.key} value={p.key}>{p.label}</option>)}
+                {(!paymentOptionsReady || availablePayments.length === 0) && (
+                  <option value="" disabled>{paymentOptionsReady ? "No payment method available" : "Loading payment methods…"}</option>
+                )}
+                {PAYMENTS.map((p) => {
+                  const available = paymentOptionsReady && availablePayments.some(option => option.key === p.key);
+                  return <option key={p.key} value={p.key} disabled={!available}>{p.label}{paymentOptionsReady && !available ? " — Unavailable" : ""}</option>;
+                })}
               </select>
+              {paymentOptionsReady && availablePayments.length > 0 && availablePayments.length < PAYMENTS.length && (
+                <p style={{ color: 'var(--muted)', fontSize: 11, marginTop: 5 }}>Unavailable methods are not accepted for the selected items.</p>
+              )}
               {invalidStore || storePayments.status === 'error' ? (
                 <p role="alert" style={{ color: '#b42318', fontSize: 12 }}>Could not load the stores’ payment options. Please refresh and try again.</p>
               ) : paymentOptionsReady && availablePayments.length === 0 ? (
@@ -1434,7 +1441,7 @@ export default function CheckoutPage() {
                   lineHeight: 1.4,
                 }}
               >
-                {form.paymentMethod === "cod"
+                {!paymentOptionsReady || availablePayments.length === 0 ? "" : form.paymentMethod === "cod"
                   ? "COD remains pending until the collection is recorded after delivery."
                   : "Simulated payment: no money is charged and account details are not verified. The payment stays pending for administrative review."}
               </small>
