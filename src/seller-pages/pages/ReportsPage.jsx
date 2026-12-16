@@ -113,11 +113,12 @@ export default function ReportsPage() {
             return (financeStatus === 'all' || status === financeStatus) && String(record.order_no).toLowerCase().includes(financeSearch.trim().toLowerCase()) && (!financeFrom || date >= financeFrom) && (!financeTo || date <= financeTo);
           });
           if (!visible.length) return <p className="panel-desc" role="status" style={{ padding: '24px 0' }}>No {financeTab} match this filter.</p>;
-          return <div style={{ overflowX: 'auto', marginTop: 16 }}><table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 700, textAlign: 'left' }}><thead><tr>{['Order', 'Customer name', 'Date', financeTab === 'payments' ? 'Method' : 'Reason', 'Status', 'Seller amount'].map((heading) => <th key={heading} scope="col" style={{ padding: '10px 12px', borderBottom: '1px solid #e8e2d8', fontSize: 12 }}>{heading}</th>)}</tr></thead><tbody>{visible.map((record) => <tr key={financeTab === 'payments' ? record.order_no : record.id}>
+          return <div style={{ overflowX: 'auto', marginTop: 16 }}><table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 700, textAlign: 'left' }}><thead><tr>{['Order', 'Customer name', 'Date', financeTab === 'payments' ? 'Method' : 'Reason', ...(financeTab === 'payments' ? ['Payment reference'] : []), 'Status', 'Seller amount'].map((heading) => <th key={heading} scope="col" style={{ padding: '10px 12px', borderBottom: '1px solid #e8e2d8', fontSize: 12 }}>{heading}</th>)}</tr></thead><tbody>{visible.map((record) => <tr key={financeTab === 'payments' ? record.order_no : record.id}>
             <td style={{ padding: 12, borderBottom: '1px solid #f0eade' }}><strong>{record.order_no}</strong></td>
             <td style={{ padding: 12, borderBottom: '1px solid #f0eade' }}>{record.customer_name || '—'}</td>
             <td style={{ padding: 12, borderBottom: '1px solid #f0eade' }}>{String(financeTab === 'payments' ? record.created_at : record.requested_at).slice(0, 10)}</td>
             <td style={{ padding: 12, borderBottom: '1px solid #f0eade' }}>{financeTab === 'payments' ? (record.method || '—').toUpperCase() : (record.reason || '—')}</td>
+            {financeTab === 'payments' && <td style={{ padding: 12, borderBottom: '1px solid #f0eade', overflowWrap: 'anywhere' }}>{['gcash', 'maya'].includes(String(record.method || '').toLowerCase()) ? (record.reference || '—') : '—'}</td>}
             <td style={{ padding: 12, borderBottom: '1px solid #f0eade', textTransform: 'capitalize' }}>{financeTab === 'payments' ? record.payment_status : record.status}</td>
             <td style={{ padding: 12, borderBottom: '1px solid #f0eade' }}>{peso(financeTab === 'payments' ? record.sales : record.amount)}</td>
           </tr>)}</tbody></table></div>;

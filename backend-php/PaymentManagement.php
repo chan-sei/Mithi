@@ -201,7 +201,7 @@ final class PaymentManagement
         $legacyRefunds = $this->legacyRefundTotals();
         $query = $this->database->prepare("
             SELECT o.id, o.order_no, o.created_at, o.status, o.payment_status, o.ship_name,
-                   pay.method, COALESCE(pay.reference_no, pay.reference) AS payment_reference,
+                   pay.method, COALESCE(NULLIF(pay.reference_no, ''), NULLIF(pay.reference, '')) AS payment_reference,
                    o.subtotal, o.discount, o.total, SUM(oi.subtotal) AS shop_subtotal,
                    COALESCE(r.completed_refunds, 0) AS completed_refunds
             FROM orders o
