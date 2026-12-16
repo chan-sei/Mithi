@@ -61,15 +61,6 @@ PortalAccess::requireLocalPage($portal ?? null);
           </div>
           <button class="login-submit" type="submit">Sign in</button>
         </form>
-        <nav aria-label="Choose a sign-in page" style="margin-top: 20px; text-align: center; font-size: 13px; line-height: 1.8">
-          <p style="color: #667085; margin-bottom: 4px">Sign in as</p>
-          <div style="display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 14px">
-            <a href="/login">Customer</a>
-            <a href="/seller/login">Seller</a>
-            <a href="/staff/login" <?= $portal === 'employee' ? 'aria-current="page"' : '' ?>>Finance staff</a>
-            <a href="/admin/login" <?= $portal === 'administrator' ? 'aria-current="page"' : '' ?>>Administrator</a>
-          </div>
-        </nav>
       </div>
     </section>
   </main>

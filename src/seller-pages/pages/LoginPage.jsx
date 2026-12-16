@@ -4,7 +4,6 @@ import AuthShell from '../components/AuthShell';
 import { applyErrors as formsApplyErrors } from '../hooks/useForms';
 import { isEmail } from '../hooks/sellerData';
 import { authApi, sellerApi } from '../../api/auth';
-import RoleLoginLinks from '../../components/shared/RoleLoginLinks';
 import bagBlue from '../../seller/images/bag-blue.png';
 import bagOrange from '../../seller/images/bag-orange.png';
 
@@ -173,7 +172,6 @@ export default function LoginPage() {
           <a className="btn-secondary-auth" href="/seller/signup">
             Create a seller account
           </a>
-          <RoleLoginLinks current="Seller" />
         </div>
       </section>
     </AuthShell>
