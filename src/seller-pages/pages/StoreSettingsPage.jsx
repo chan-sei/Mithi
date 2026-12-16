@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import SellerShell from '../components/SellerShell';
 import Icon from '../components/Icon';
 import { REGIONS, isEmail } from '../hooks/sellerData';
@@ -6,6 +6,10 @@ import { applyErrors as formsApplyErrors, fillSelect } from '../hooks/useForms';
 import { sellerApi } from '../../api/auth';
 
 export default function StoreSettingsPage() {
+  const [paymentMode, setPaymentMode] = useState('all');
+  const [paymentStatus, setPaymentStatus] = useState('');
+  const [paymentLoading, setPaymentLoading] = useState(true);
+  const [paymentSaving, setPaymentSaving] = useState(false);
   const formRef = useRef(null);
   const statusRef = useRef(null);
   const saveStatusRef = useRef(null);
@@ -13,6 +17,31 @@ export default function StoreSettingsPage() {
   const logoPreviewRef = useRef(null);
   const logoPlaceholderRef = useRef(null);
   const submittedRef = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    sellerApi.paymentPreferences().then(res => {
+      if (!res.success) throw new Error(res.message || 'Could not load payment options.');
+      if (active) setPaymentMode(res.data.mode);
+    }).catch(error => { if (active) setPaymentStatus(error.message); })
+      .finally(() => { if (active) setPaymentLoading(false); });
+    return () => { active = false; };
+  }, []);
+
+  async function savePaymentMode(event) {
+    event.preventDefault();
+    setPaymentSaving(true);
+    setPaymentStatus('');
+    try {
+      const res = await sellerApi.savePaymentPreferences(paymentMode);
+      if (!res.success) throw new Error(res.message || 'Could not save payment options.');
+      setPaymentStatus('Payment options saved.');
+    } catch (error) {
+      setPaymentStatus(error.message || 'Could not save payment options.');
+    } finally {
+      setPaymentSaving(false);
+    }
+  }
 
   useEffect(() => {
     const form = formRef.current;
@@ -261,6 +290,21 @@ export default function StoreSettingsPage() {
           </form>
         </section>
         <section className="panel h-fit">
+          <h2>Accepted payment methods</h2>
+          <p className="panel-desc">Choose which payment methods customers can use for your products.</p>
+          <form onSubmit={savePaymentMode}>
+            <label className="field-label" htmlFor="payment-mode">Payment options</label>
+            <select className="control" id="payment-mode" value={paymentMode} onChange={event => setPaymentMode(event.target.value)} disabled={paymentLoading || paymentSaving}>
+              <option value="all">All available methods</option>
+              <option value="both">COD and e-wallet only</option>
+              <option value="cod_only">COD only</option>
+              <option value="ewallet_only">E-wallet only (GCash or Maya)</option>
+            </select>
+            <button type="submit" className="store-save" disabled={paymentLoading || paymentSaving} style={{ marginTop: 12 }}>
+              {paymentSaving ? 'Saving…' : 'Save payment options'}
+            </button>
+            <p className="save-status" role="status">{paymentStatus}</p>
+          </form>
           <h2 className="tips-title">A warm welcome starts here.</h2>
           <p className="panel-desc tips-desc">Help people feel confident shopping with your store.</p>
           <ol className="tips">

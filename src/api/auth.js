@@ -195,6 +195,10 @@ export const authApi = {
 
 export const sellerApi = {
   store: () => request('/Seller/seller_inventory.php?action=store', { method: 'GET' }),
+  paymentPreferences: () => request('/Seller/seller_inventory.php?action=payment_preferences', { method: 'GET' }),
+  savePaymentPreferences: async (mode) => request('/Seller/seller_inventory.php', {
+    method: 'POST', body: { action: 'payment_preferences', mode, csrf_token: await getCsrfToken() },
+  }),
   csrf: () => request('/Seller/seller_inventory.php?action=csrf', { method: 'GET' }),
   saveStore: async (details, logoFile = null) => {
     const csrfToken = await getCsrfToken();
@@ -348,6 +352,7 @@ export const cartApi = {
 
 /* ── Checkout (checkout.php) ─────────────────────────────────────────── */
 export const checkoutApi = {
+  storePaymentPreferences: (ids) => request('/store_payment_preferences.php?store_ids=' + ids.map(Number).join(',')),
   vouchers: () => request('/checkout.php?action=vouchers', { method: 'GET' }),
   info: () => request('/checkout.php', { method: 'GET' }),
   place: (details) => request('/checkout.php', { method: 'POST', body: details }),

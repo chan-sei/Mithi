@@ -27,6 +27,14 @@ const PAYMENTS = [
   },
 ];
 
+const paymentAllowed = (mode, method) => {
+  if (mode === 'all') return true;
+  if (mode === 'both') return ['cod', 'ewallet'].includes(method);
+  if (mode === 'cod_only') return method === 'cod';
+  if (mode === 'ewallet_only') return method === 'ewallet';
+  return false;
+};
+
 const peso = (n) =>
   "₱" + Number(n).toLocaleString("en-PH", { minimumFractionDigits: 2 });
 const digitsOnly = (value) =>
@@ -251,6 +259,7 @@ export default function CheckoutPage() {
   const [selectedCoupon, setSelectedCoupon] = useState(null);
   const [savedAddresses, setSavedAddresses] = useState([]);
   const [selectedAddressId, setSelectedAddressId] = useState("new");
+  const [storePayments, setStorePayments] = useState({ key: '', status: 'loading', modes: {} });
 
   const [form, setForm] = useState(() => {
     let user = {};
@@ -297,6 +306,34 @@ export default function CheckoutPage() {
 
   const navigate = useNavigate();
 
+  const storeIds = [...new Set(items.map(item => Number(item.store_id)).filter(id => Number.isInteger(id) && id > 0))].sort((a, b) => a - b);
+  const storeIdsKey = storeIds.join(',');
+  const invalidStore = items.some(item => !Number.isInteger(Number(item.store_id)) || Number(item.store_id) <= 0);
+  const paymentOptionsReady = items.length > 0 && !invalidStore && storePayments.key === storeIdsKey && storePayments.status === 'ready';
+  const availablePayments = paymentOptionsReady
+    ? PAYMENTS.filter(option => storeIds.every(id => paymentAllowed(storePayments.modes[id], option.key)))
+    : [];
+  const availablePaymentKeys = availablePayments.map(option => option.key).join(',');
+
+  useEffect(() => {
+    if (!storeIdsKey) return;
+    let active = true;
+    setStorePayments({ key: storeIdsKey, status: 'loading', modes: {} });
+    checkoutApi.storePaymentPreferences(storeIdsKey.split(',')).then(res => {
+      if (!res.success) throw new Error(res.message || 'Could not load payment options.');
+      if (active) setStorePayments({ key: storeIdsKey, status: 'ready', modes: res.data || {} });
+    }).catch(() => {
+      if (active) setStorePayments({ key: storeIdsKey, status: 'error', modes: {} });
+    });
+    return () => { active = false; };
+  }, [storeIdsKey]);
+
+  useEffect(() => {
+    if (!paymentOptionsReady || !availablePaymentKeys) return;
+    const allowed = availablePaymentKeys.split(',');
+    setForm(current => allowed.includes(current.paymentMethod) ? current : { ...current, paymentMethod: allowed[0] });
+  }, [paymentOptionsReady, availablePaymentKeys, form.paymentMethod]);
+
   useEffect(() => {
     let cancelled = false;
 
@@ -319,7 +356,8 @@ export default function CheckoutPage() {
           setItems([{ product_id: directPurchase.productId, variant_id: directPurchase.variantId,
             product_name: product.name, quantity, price, unit_price: price, subtotal: price * quantity,
             size: variant.size, color: variant.color, image_url: product.image,
-            store_id: product.store_id, store_name: product.store_name || (typeof product.store === 'string' ? product.store : product.store?.name),
+            store_id: product.store_id ?? product.store_info?.id ?? product.store?.id,
+            store_name: product.store_name || product.store_info?.name || (typeof product.store === 'string' ? product.store : product.store?.name),
             store_province: product.store_province || product.store?.province,
             store_region: product.store_region || product.store?.region }]);
           setSubtotal(price * quantity);
@@ -485,6 +523,7 @@ export default function CheckoutPage() {
 
   function handleSubmit(e) {
     e.preventDefault();
+    if (!paymentOptionsReady || !availablePayments.some(option => option.key === form.paymentMethod)) return;
     if (!submitting) setConfirmOpen(true);
   }
 
@@ -1374,8 +1413,15 @@ export default function CheckoutPage() {
                 value={form.paymentMethod}
                 onChange={(e) => setField("paymentMethod", e.target.value)}
               >
-                {PAYMENTS.map((p) => <option key={p.key} value={p.key} disabled={p.disabled}>{p.label}</option>)}
+                {!paymentOptionsReady || availablePayments.length === 0
+                  ? <option value="">No payment method available</option>
+                  : availablePayments.map((p) => <option key={p.key} value={p.key}>{p.label}</option>)}
               </select>
+              {invalidStore || storePayments.status === 'error' ? (
+                <p role="alert" style={{ color: '#b42318', fontSize: 12 }}>Could not load the stores’ payment options. Please refresh and try again.</p>
+              ) : paymentOptionsReady && availablePayments.length === 0 ? (
+                <p role="alert" style={{ color: '#b42318', fontSize: 12 }}>These stores do not share a payment method. Please check out their items separately.</p>
+              ) : null}
               <small
                 style={{
                   display: "block",
@@ -1700,7 +1746,7 @@ export default function CheckoutPage() {
               type="submit"
               className="btn-primary"
               style={{ width: "100%" }}
-              disabled={submitting}
+              disabled={submitting || !paymentOptionsReady || !availablePayments.some(option => option.key === form.paymentMethod)}
             >
               {submitting ? "Placing order…" : form.paymentMethod === "ewallet" ? `Continue to ${form.walletProvider === "maya" ? "Maya" : "GCash"}` : "Place order"}
             </button>

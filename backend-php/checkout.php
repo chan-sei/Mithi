@@ -7,6 +7,7 @@ ini_set('log_errors', '1');
 require_once __DIR__ . '/database.php';
 require_once __DIR__ . '/Auth.php';
 require_once __DIR__ . '/gcash_demo_config.php';
+require_once __DIR__ . '/StorePaymentPreferences.php';
 
 final class CheckoutRejected extends RuntimeException
 {
@@ -624,6 +625,16 @@ final class CheckoutProcessor
                     throw new CheckoutRejected('One or more selected items are no longer in your cart.');
                 }
                 $isPartialCheckout = count($items) < count($cartItems);
+            }
+
+            $storeIds = array_map(static fn(array $item): int => (int) ($item['store_id'] ?? 0), $items);
+            if (in_array(0, $storeIds, true)) throw new CheckoutRejected('A store is unavailable. Please review your cart.');
+            $paymentModes = StorePaymentPreferences::forStores($this->conn, $storeIds);
+            foreach ($items as $item) {
+                $mode = $paymentModes[(int) $item['store_id']] ?? 'all';
+                if (!StorePaymentPreferences::allows($mode, $paymentMethod)) {
+                    throw new CheckoutRejected(($item['store_name'] ?? 'A store') . ' does not accept this payment method. Please choose another method or check out separately.');
+                }
             }
 
             $subtotal = 0.0;

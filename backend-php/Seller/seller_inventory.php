@@ -4,6 +4,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/../database.php';
 require_once __DIR__ . '/../Auth.php';
 require_once __DIR__ . '/../OrderDeliveryUpdater.php';
+require_once __DIR__ . '/../StorePaymentPreferences.php';
 
 final class SellerProductApi
 {
@@ -708,6 +709,11 @@ final class SellerProductApi
             if ($action === 'store') {
                 $this->ok($this->storePayload());
             }
+            if ($action === 'payment_preferences') {
+                $store = $this->requireStore();
+                $modes = StorePaymentPreferences::forStores($this->db, [(int) $store['id']]);
+                $this->ok(['mode' => $modes[(int) $store['id']]]);
+            }
             if ($action === 'categories') {
                 $rows = $this->db->query(
                     'SELECT id, name FROM categories WHERE is_active = 1 ORDER BY sort_order ASC, name ASC'
@@ -749,6 +755,20 @@ final class SellerProductApi
             $this->saveStore($input);
         }
         $this->requireSeller();
+        if ($action === 'payment_preferences') {
+            $store = $this->requireStore();
+            $mode = (string) ($input['mode'] ?? '');
+            if (!in_array($mode, StorePaymentPreferences::MODES, true)) $this->fail(422, 'Choose a valid payment option.');
+            try {
+                StorePaymentPreferences::ensureTable($this->db);
+                $stmt = $this->db->prepare('INSERT INTO store_payment_preferences (store_id, mode) VALUES (?, ?) ON DUPLICATE KEY UPDATE mode = VALUES(mode)');
+                $stmt->execute([(int) $store['id'], $mode]);
+            } catch (Throwable $error) {
+                error_log('Could not save store payment options: ' . $error->getMessage());
+                $this->fail(503, 'Could not save payment options. Please contact support.');
+            }
+            $this->ok(['mode' => $mode]);
+        }
         if ($action === 'create') {
             $this->createProduct($input);
         }
