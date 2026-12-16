@@ -22,6 +22,7 @@ register_shutdown_function(static function (): void {
 
 require_once __DIR__ . '/../database.php';
 require_once __DIR__ . '/../Auth.php';
+require_once __DIR__ . '/../OrderPaymentGuard.php';
 
 if (!headers_sent()) {
     header('Content-Type: application/json; charset=utf-8');
@@ -449,6 +450,11 @@ if ($method === 'POST') {
             $orderStatus = dashResolveOrderStatus($db, ['to_ship', 'shipped', 'out_for_delivery', 'delivered']);
             $note = (string) ($input['note'] ?? 'Seller approved order and sent to deliveries');
             $db->beginTransaction();
+            $paymentOrder = $db->prepare('SELECT id, status, payment_status FROM orders WHERE id = ? FOR UPDATE');
+            $paymentOrder->execute([$orderId]);
+            $lockedOrder = $paymentOrder->fetch();
+            if (!$lockedOrder || strtolower((string) $lockedOrder['status']) === 'cancelled') throw new RuntimeException('This order cannot be approved.');
+            OrderPaymentGuard::requireFulfillable($db, $lockedOrder);
             $db->prepare("UPDATE `orders` SET `status` = :status{$orderUpdatedSql} WHERE `id` = :id")
                 ->execute(['status' => $orderStatus, 'id' => $orderId]);
             $deliveryInfo = dashUpsertDelivery($db, $orderId, 'preparing', $carrier, $trackingInput);
@@ -530,6 +536,13 @@ if ($method === 'POST') {
                 'cancelled'        => dashResolveOrderStatus($db, ['cancelled']),
             };
             $db->beginTransaction();
+            if ($deliveryStatus !== 'cancelled') {
+                $paymentOrder = $db->prepare('SELECT id, status, payment_status FROM orders WHERE id = ? FOR UPDATE');
+                $paymentOrder->execute([$orderId]);
+                $lockedOrder = $paymentOrder->fetch();
+                if (!$lockedOrder || strtolower((string) $lockedOrder['status']) === 'cancelled') throw new RuntimeException('This order cannot be updated.');
+                OrderPaymentGuard::requireFulfillable($db, $lockedOrder);
+            }
             $deliveryInfo = dashUpsertDelivery(
                 $db,
                 $orderId,
@@ -561,6 +574,9 @@ if ($method === 'POST') {
             ]);
         }
         dashRespond(400, ['success' => false, 'message' => 'Unsupported action: ' . $rawAction]);
+    } catch (WalletPaymentPending $error) {
+        if (isset($db) && $db->inTransaction()) $db->rollBack();
+        dashRespond(409, ['success' => false, 'message' => $error->getMessage()]);
     } catch (Throwable $error) {
         if (isset($db) && $db->inTransaction()) {
             $db->rollBack();

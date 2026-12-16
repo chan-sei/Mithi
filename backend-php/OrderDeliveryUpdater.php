@@ -1,5 +1,6 @@
 <?php
 declare(strict_types=1);
+require_once __DIR__ . '/OrderPaymentGuard.php';
 
 final class OrderDeliveryUpdater
 {
@@ -45,6 +46,7 @@ final class OrderDeliveryUpdater
             if ($order['status'] === 'cancelled') {
                 throw new RuntimeException('Cancelled orders cannot be updated.', 409);
             }
+            OrderPaymentGuard::requireFulfillable($pdo, $order);
 
             $orderId = (int) $order['id'];
             $customerUserId = (int) $order['user_id'];

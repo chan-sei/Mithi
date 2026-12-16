@@ -46,6 +46,9 @@ try {
         null
     );
     echo json_encode(['success' => true, 'data' => $result]);
+} catch (WalletPaymentPending $e) {
+    http_response_code(409);
+    echo json_encode(['success' => false, 'message' => $e->getMessage()]);
 } catch (Throwable $e) {
     $code = $e->getCode();
     http_response_code(($code >= 400 && $code < 500) ? $code : 500);

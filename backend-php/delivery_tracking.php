@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/database.php';
 require_once __DIR__ . '/Auth.php';
+require_once __DIR__ . '/OrderPaymentGuard.php';
 
 $sellerNotifServicePath = __DIR__ . '/Seller/Seller_Notificationservices.php';
 if (!is_file($sellerNotifServicePath)) {
@@ -275,7 +276,7 @@ try {
             try {
                 $pdo->beginTransaction();
                 $find = $pdo->prepare(
-                    'SELECT id, status FROM orders WHERE order_no = :order_no AND user_id = :user_id LIMIT 1 FOR UPDATE'
+                    'SELECT id, status, payment_status FROM orders WHERE order_no = :order_no AND user_id = :user_id LIMIT 1 FOR UPDATE'
                 );
                 $find->execute(['order_no' => $orderNo, 'user_id' => (int) $userId]);
                 $order = $find->fetch();
@@ -291,6 +292,8 @@ try {
                     $pdo->rollBack();
                     deliveryRespond(409, ['success' => false, 'message' => 'Only shipped orders can be confirmed as received.', 'data' => []]);
                 }
+
+                OrderPaymentGuard::requireFulfillable($pdo, $order);
 
                 $orderId = (int) $order['id'];
                 $historyId = nextDeliveryId($pdo, 'order_status_history');
@@ -544,6 +547,9 @@ try {
         'message' => $result === [] ? 'No deliveries yet.' : 'Deliveries loaded.',
         'data' => $result,
     ]);
+} catch (WalletPaymentPending $error) {
+    if (isset($pdo) && $pdo->inTransaction()) $pdo->rollBack();
+    deliveryRespond(409, ['success' => false, 'message' => $error->getMessage(), 'data' => []]);
 } catch (Throwable $error) {
     error_log('Delivery tracking error: ' . $error->getMessage());
     deliveryRespond(500, [

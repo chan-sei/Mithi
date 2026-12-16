@@ -232,6 +232,9 @@ export default function PurchaseHistoryPage() {
         <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
           {orders.map((order) => {
             const style = STATUS_STYLE[order.status] || STATUS_STYLE.pending;
+            const walletOnHold = ["gcash", "maya"].includes(String(order.payment_method || "").toLowerCase())
+              && ["pending", "unpaid", "failed"].includes(String(order.payment_status || "").toLowerCase())
+              && ["pending", "processing", "to_ship"].includes(String(order.status || "").toLowerCase());
             return (
               <details
                 key={order.id ?? order.order_no}
@@ -281,7 +284,10 @@ export default function PurchaseHistoryPage() {
                       color: style.fg,
                     }}
                   >
-                    {style.label}
+                    Order: {style.label}
+                  </span>
+                  <span style={{ padding: "5px 14px", borderRadius: 999, fontSize: 12, fontWeight: 700, background: order.payment_status === "failed" ? "#fde8e8" : "#eef2f6", color: order.payment_status === "failed" ? "#b42318" : "var(--slate)" }}>
+                    Payment: {String(order.payment_status || "unknown").replace(/_/g, " ")}
                   </span>
                   <span style={{ fontSize: 13, color: "var(--slate)", fontWeight: 700 }}>{peso(order.total)} · View details ▾</span>
                 </summary>
@@ -365,7 +371,7 @@ export default function PurchaseHistoryPage() {
                     <div>
                       <span style={{ color: "var(--muted)" }}>Delivery: </span>
                       <strong style={{ textTransform: "capitalize" }}>
-                        {(order.delivery_status || "preparing").replace(
+                        {(walletOnHold ? "On hold — awaiting payment" : (order.delivery_status || "preparing")).replace(
                           /_/g,
                           " ",
                         )}
@@ -460,6 +466,11 @@ export default function PurchaseHistoryPage() {
                       marginTop: 16,
                     }}
                   >
+                    {order.wallet_retry_available && (
+                      <Link to={`/wallet-demo/${order.id}`} className="buy" style={{ textDecoration: "none" }}>
+                        Retry simulated payment
+                      </Link>
+                    )}
                     {CANCELABLE.includes(order.status) &&
                       cancelOpenId !== order.id && (
                         <button

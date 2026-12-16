@@ -526,6 +526,7 @@ final class SellerProductApi
             SELECT o.id, o.order_no, o.status, o.payment_status, o.total, o.created_at,
                    o.ship_name, o.ship_phone, o.ship_city, o.ship_province,
                    d.carrier, d.tracking_no,
+                   (SELECT pay.method FROM payments pay WHERE pay.order_id = o.id ORDER BY pay.id DESC LIMIT 1) AS payment_method,
                    COUNT(oi.id) AS item_count, COALESCE(SUM(oi.subtotal), 0) AS seller_total
             FROM orders o
             INNER JOIN order_items oi ON oi.order_id = o.id
@@ -547,6 +548,7 @@ final class SellerProductApi
             'items' => (int) $row['item_count'],
             'total' => (float) $row['seller_total'],
             'payment_status' => $row['payment_status'],
+            'payment_method' => $row['payment_method'],
             'status' => $row['status'],
             'carrier' => $row['carrier'] ?? '',
             'tracking_no' => $row['tracking_no'] ?? '',
@@ -1297,6 +1299,8 @@ final class SellerProductApi
                 (int) $store['id']
             );
             $this->ok($result);
+        } catch (WalletPaymentPending $e) {
+            $this->fail(409, $e->getMessage());
         } catch (Throwable $e) {
             $code = $e->getCode();
             $httpStatus = ($code >= 400 && $code < 500) ? $code : 500;

@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/database.php';
 require_once __DIR__ . '/Auth.php';
+require_once __DIR__ . '/gcash_demo_config.php';
 
 function ordersRespond(int $status, array $body): never
 {
@@ -21,6 +22,10 @@ try {
     }
 
     $pdo = Database::connect();
+    $hasWalletAttempts = gcashDemoEnabled() && $pdo->query("SHOW TABLES LIKE 'gcash_demo_attempts'")->fetchColumn() !== false;
+    $walletRetrySql = $hasWalletAttempts
+        ? "CASE WHEN LOWER(p.method) IN ('gcash', 'maya') AND LOWER(p.status) = 'failed' AND LOWER(o.payment_status) = 'failed' AND o.status IN ('pending', 'processing', 'to_ship') AND EXISTS (SELECT 1 FROM gcash_demo_attempts a WHERE a.payment_id = p.id AND a.order_id = o.id AND a.status = 'failed') THEN 1 ELSE 0 END"
+        : '0';
     $stmt = $pdo->prepare("
         SELECT
             o.id,
@@ -35,6 +40,7 @@ try {
             o.created_at,
             p.method,
             p.status AS payment_record_status,
+            {$walletRetrySql} AS wallet_retry_available,
             d.status AS delivery_status,
             d.tracking_no,
             d.carrier
@@ -85,6 +91,7 @@ try {
             'total' => (float) $order['total'],
             'payment_status' => $order['payment_status'],
             'payment_method' => $order['method'],
+            'wallet_retry_available' => (bool) $order['wallet_retry_available'],
             'delivery_status' => $order['delivery_status'],
             'tracking_no' => $order['tracking_no'],
             'carrier' => $order['carrier'],

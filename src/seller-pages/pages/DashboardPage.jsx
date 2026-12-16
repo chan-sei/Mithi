@@ -1238,6 +1238,9 @@ export default function DashboardPage() {
                   const canDecide =
                     !alreadyInDelivery &&
                     ["pending", "not_approved"].includes(st);
+                  const walletOnHold = ["gcash", "maya"].includes(String(order.payment_method || "").toLowerCase())
+                    && ["pending", "unpaid", "failed"].includes(String(order.payment_status || "").toLowerCase())
+                    && ["pending", "processing", "to_ship"].includes(st);
                   const isRowBusy = decisionBusy.orderKey === orderKey;
                   const rowDisabled =
                     Boolean(decisionBusy.orderKey) ||
@@ -1257,7 +1260,11 @@ export default function DashboardPage() {
                         }}
                       />
                       <td>
-                        {canDecide ? (
+                        {walletOnHold ? (
+                          <span style={{ fontSize: 12, color: "#b42318", fontWeight: 600 }}>
+                            On hold: {String(order.payment_status).toLowerCase() === "failed" ? "payment failed" : "awaiting payment"}
+                          </span>
+                        ) : canDecide ? (
                           <>
                             <button
                               type="button"
