@@ -28,7 +28,7 @@ const PAYMENTS = [
 ];
 
 const paymentAllowed = (mode, method) => {
-  if (mode === 'all') return true;
+  if (mode === 'all' || mode === 'inherit') return true;
   if (mode === 'both') return ['cod', 'ewallet'].includes(method);
   if (mode === 'cod_only') return method === 'cod';
   if (mode === 'ewallet_only') return method === 'ewallet';
@@ -259,7 +259,7 @@ export default function CheckoutPage() {
   const [selectedCoupon, setSelectedCoupon] = useState(null);
   const [savedAddresses, setSavedAddresses] = useState([]);
   const [selectedAddressId, setSelectedAddressId] = useState("new");
-  const [storePayments, setStorePayments] = useState({ key: '', status: 'loading', modes: {} });
+  const [storePayments, setStorePayments] = useState({ key: '', status: 'loading', modes: {}, products: {} });
 
   const [form, setForm] = useState(() => {
     let user = {};
@@ -308,25 +308,28 @@ export default function CheckoutPage() {
 
   const storeIds = [...new Set(items.map(item => Number(item.store_id)).filter(id => Number.isInteger(id) && id > 0))].sort((a, b) => a - b);
   const storeIdsKey = storeIds.join(',');
-  const invalidStore = items.some(item => !Number.isInteger(Number(item.store_id)) || Number(item.store_id) <= 0);
-  const paymentOptionsReady = items.length > 0 && !invalidStore && storePayments.key === storeIdsKey && storePayments.status === 'ready';
+  const productIds = [...new Set(items.map(item => Number(item.product_id)).filter(id => Number.isInteger(id) && id > 0))].sort((a, b) => a - b);
+  const productIdsKey = productIds.join(',');
+  const paymentKey = `${storeIdsKey}|${productIdsKey}`;
+  const invalidStore = items.some(item => !Number.isInteger(Number(item.store_id)) || Number(item.store_id) <= 0 || !Number.isInteger(Number(item.product_id)) || Number(item.product_id) <= 0);
+  const paymentOptionsReady = items.length > 0 && !invalidStore && storePayments.key === paymentKey && storePayments.status === 'ready';
   const availablePayments = paymentOptionsReady
-    ? PAYMENTS.filter(option => storeIds.every(id => paymentAllowed(storePayments.modes[id], option.key)))
+    ? PAYMENTS.filter(option => storeIds.every(id => paymentAllowed(storePayments.modes[id], option.key)) && productIds.every(id => paymentAllowed(storePayments.products[id], option.key)))
     : [];
   const availablePaymentKeys = availablePayments.map(option => option.key).join(',');
 
   useEffect(() => {
-    if (!storeIdsKey) return;
+    if (!storeIdsKey || !productIdsKey) return;
     let active = true;
-    setStorePayments({ key: storeIdsKey, status: 'loading', modes: {} });
-    checkoutApi.storePaymentPreferences(storeIdsKey.split(',')).then(res => {
+    setStorePayments({ key: paymentKey, status: 'loading', modes: {}, products: {} });
+    checkoutApi.storePaymentPreferences(storeIdsKey.split(','), productIdsKey.split(',')).then(res => {
       if (!res.success) throw new Error(res.message || 'Could not load payment options.');
-      if (active) setStorePayments({ key: storeIdsKey, status: 'ready', modes: res.data || {} });
+      if (active) setStorePayments({ key: paymentKey, status: 'ready', modes: res.data?.stores || {}, products: res.data?.products || {} });
     }).catch(() => {
-      if (active) setStorePayments({ key: storeIdsKey, status: 'error', modes: {} });
+      if (active) setStorePayments({ key: paymentKey, status: 'error', modes: {}, products: {} });
     });
     return () => { active = false; };
-  }, [storeIdsKey]);
+  }, [storeIdsKey, productIdsKey, paymentKey]);
 
   useEffect(() => {
     if (!paymentOptionsReady || !availablePaymentKeys) return;
@@ -1420,7 +1423,7 @@ export default function CheckoutPage() {
               {invalidStore || storePayments.status === 'error' ? (
                 <p role="alert" style={{ color: '#b42318', fontSize: 12 }}>Could not load the stores’ payment options. Please refresh and try again.</p>
               ) : paymentOptionsReady && availablePayments.length === 0 ? (
-                <p role="alert" style={{ color: '#b42318', fontSize: 12 }}>These stores do not share a payment method. Please check out their items separately.</p>
+                <p role="alert" style={{ color: '#b42318', fontSize: 12 }}>These products do not share a payment method. Please check out compatible items separately.</p>
               ) : null}
               <small
                 style={{

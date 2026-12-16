@@ -352,7 +352,7 @@ export const cartApi = {
 
 /* ── Checkout (checkout.php) ─────────────────────────────────────────── */
 export const checkoutApi = {
-  storePaymentPreferences: (ids) => request('/store_payment_preferences.php?store_ids=' + ids.map(Number).join(',')),
+  storePaymentPreferences: (ids, productIds) => request('/store_payment_preferences.php?store_ids=' + ids.map(Number).join(',') + '&product_ids=' + productIds.map(Number).join(',')),
   vouchers: () => request('/checkout.php?action=vouchers', { method: 'GET' }),
   info: () => request('/checkout.php', { method: 'GET' }),
   place: (details) => request('/checkout.php', { method: 'POST', body: details }),

@@ -108,6 +108,7 @@ export default function InventoryPage() {
             description: product.description || '',
             categoryId: String(product.category_id || ''),
             status: product.status || 'draft',
+            paymentMode: product.payment_mode || 'inherit',
             variants,
           });
         })
@@ -180,7 +181,7 @@ export default function InventoryPage() {
 
     setEditBusy(true);
     try {
-      await sellerApi.updateProduct({
+      const response = await sellerApi.updateProduct({
         id: editingId,
         name: editForm.name.trim(),
         description: editForm.description.trim(),
@@ -188,8 +189,10 @@ export default function InventoryPage() {
         price: Math.min(...variants.map((variant) => variant.price)),
         quantity: variants.reduce((total, variant) => total + variant.stock, 0),
         status: editForm.status,
+        payment_mode: editForm.paymentMode,
         variants,
       });
+      if (!response.success) throw new Error(response.message || 'Could not update the product.');
       setEditingId(null);
       setEditForm(null);
       setRefreshKey((current) => current + 1);
@@ -289,6 +292,16 @@ export default function InventoryPage() {
                       <option value="draft">Draft</option>
                       <option value="inactive">Inactive</option>
                     </select>
+                  </label>
+                  <label>
+                    <span style={labelStyle}>Accepted payment methods</span>
+                    <select className="control" value={editForm.paymentMode} onChange={(event) => setEditForm({ ...editForm, paymentMode: event.target.value })}>
+                      <option value="inherit">Use store payment settings</option>
+                      <option value="both">COD and e-wallet only</option>
+                      <option value="cod_only">COD only</option>
+                      <option value="ewallet_only">E-wallet only (GCash or Maya)</option>
+                    </select>
+                    <small style={{ display: 'block', marginTop: 5, color: 'var(--muted-foreground)' }}>Your store payment settings also apply.</small>
                   </label>
                 </div>
 

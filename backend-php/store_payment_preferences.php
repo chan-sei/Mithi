@@ -16,7 +16,22 @@ try {
         echo json_encode(['success' => false, 'message' => 'Invalid stores.']);
         exit;
     }
-    echo json_encode(['success' => true, 'data' => StorePaymentPreferences::forStores(Database::connect(), explode(',', $raw))]);
+    $db = Database::connect();
+    $stores = StorePaymentPreferences::forStores($db, explode(',', $raw));
+    if (!isset($_GET['product_ids'])) {
+        echo json_encode(['success' => true, 'data' => $stores]);
+        exit;
+    }
+    $productsRaw = (string) $_GET['product_ids'];
+    if (!preg_match('/^\d+(,\d+){0,99}$/', $productsRaw)) {
+        http_response_code(400);
+        echo json_encode(['success' => false, 'message' => 'Invalid products.']);
+        exit;
+    }
+    echo json_encode(['success' => true, 'data' => [
+        'stores' => $stores,
+        'products' => StorePaymentPreferences::forProducts($db, explode(',', $productsRaw)),
+    ]]);
 } catch (Throwable $error) {
     error_log('Store payment preferences: ' . $error->getMessage());
     http_response_code(503);

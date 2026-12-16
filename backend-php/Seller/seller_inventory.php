@@ -905,6 +905,7 @@ final class SellerProductApi
                 'category_id' => (int) $product['category_id'],
                 'status' => $product['status'],
                 'quantity' => (int) $stock->fetchColumn(),
+                'payment_mode' => StorePaymentPreferences::forProducts($this->db, [$id])[$id],
             ],
             'variants' => array_map(static fn(array $variant): array => [
                 'id' => (int) $variant['id'],
@@ -1096,8 +1097,27 @@ final class SellerProductApi
         }
         $status = $requested === 'active' && $quantity > 0 ? 'active' : ($requested === 'active' ? 'draft' : $requested);
 
+        $paymentMode = array_key_exists('payment_mode', $input) ? (string) $input['payment_mode'] : null;
+        if ($paymentMode !== null && !in_array($paymentMode, array_merge(['inherit'], StorePaymentPreferences::MODES), true)) {
+            $this->fail(422, 'Choose a valid payment option.');
+        }
+        try {
+            if ($paymentMode !== null && $paymentMode !== 'inherit') StorePaymentPreferences::ensureProductTable($this->db);
+            $hasPaymentTable = $paymentMode !== null && StorePaymentPreferences::productTableExists($this->db);
+        } catch (Throwable $error) {
+            error_log('Product payment settings unavailable: ' . $error->getMessage());
+            $this->fail(503, 'Could not save payment options. Please contact support.');
+        }
+
         $this->db->beginTransaction();
         try {
+            if ($hasPaymentTable) {
+                if ($paymentMode === 'inherit') {
+                    $this->db->prepare('DELETE FROM product_payment_preferences WHERE product_id = ?')->execute([$id]);
+                } else {
+                    $this->db->prepare('INSERT INTO product_payment_preferences (product_id, mode) VALUES (?, ?) ON DUPLICATE KEY UPDATE mode = VALUES(mode)')->execute([$id, $paymentMode]);
+                }
+            }
             $this->db->prepare(
                 'UPDATE products
                  SET name = :name, description = :description, base_price = :price,

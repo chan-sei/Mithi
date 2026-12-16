@@ -630,9 +630,11 @@ final class CheckoutProcessor
             $storeIds = array_map(static fn(array $item): int => (int) ($item['store_id'] ?? 0), $items);
             if (in_array(0, $storeIds, true)) throw new CheckoutRejected('A store is unavailable. Please review your cart.');
             $paymentModes = StorePaymentPreferences::forStores($this->conn, $storeIds);
+            $productModes = StorePaymentPreferences::forProducts($this->conn, array_column($items, 'product_id'));
             foreach ($items as $item) {
                 $mode = $paymentModes[(int) $item['store_id']] ?? 'all';
-                if (!StorePaymentPreferences::allows($mode, $paymentMethod)) {
+                $productMode = $productModes[(int) $item['product_id']] ?? 'inherit';
+                if (!StorePaymentPreferences::allows($mode, $paymentMethod) || !StorePaymentPreferences::allows($productMode, $paymentMethod)) {
                     throw new CheckoutRejected(($item['store_name'] ?? 'A store') . ' does not accept this payment method. Please choose another method or check out separately.');
                 }
             }
