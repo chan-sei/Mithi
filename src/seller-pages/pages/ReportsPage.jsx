@@ -55,6 +55,13 @@ export default function ReportsPage() {
         </p>
       </section>
 
+      {earnings && <SalesTrend rows={(earnings.orders || []).map((order) => ({
+        date: String(order.created_at).slice(0, 10),
+        status: order.payment_status === 'unpaid' ? 'pending' : order.payment_status,
+        total: order.sales,
+        payment_count: 1,
+      }))} latestFirst scope="Your shop’s orders" description="Grouped by order date (UTC) and current payment status. Amounts are your shop’s merchandise sales after discounts, before commission, and exclude shipping and tax. Pending, failed and refunded amounts are not income." />}
+
       <section className="panel">
         <h2>Payment Management</h2>
         {earningsError && <p role="alert">{earningsError}</p>}
@@ -80,13 +87,6 @@ export default function ReportsPage() {
           </div>
         </>}
       </section>
-
-      {earnings && <SalesTrend rows={(earnings.orders || []).map((order) => ({
-        date: String(order.created_at).slice(0, 10),
-        status: order.payment_status === 'unpaid' ? 'pending' : order.payment_status,
-        total: order.sales,
-        payment_count: 1,
-      }))} latestFirst scope="Your shop’s orders" description="Grouped by order date (UTC) and current payment status. Amounts are your shop’s merchandise sales after discounts, before commission, and exclude shipping and tax. Pending, failed and refunded amounts are not income." />}
 
       {earnings && <section className="panel" aria-label="Shop financial records">
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', alignItems: 'center', marginBottom: 16 }}>
