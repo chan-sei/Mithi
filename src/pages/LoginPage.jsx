@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { authApi, cartApi, takePendingCart } from '../api/auth';
 import Toast from '../components/shared/Toast';
+import RoleLoginLinks from '../components/shared/RoleLoginLinks';
 
 // Images
 import bannerVineTop    from '../assets/login/banner-vine-top.png';
@@ -372,6 +373,7 @@ export default function LoginPage() {
               </button>
             </p>
           )}
+          {mode === 'login' && <RoleLoginLinks current="Customer" />}
         </section>
       </main>
     </div>
